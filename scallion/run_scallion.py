@@ -6,7 +6,23 @@ import hailtop.batch as hb
 from numpy.linalg import LinAlgError
 from scipy.special import gammaincc
 
-from utils.processing import get_significant_genes, filter_gene_matrix, get_remaining_genes
+from utils.processing import get_remaining_genes
+from utils.resources import (
+    GENEBASS_PHENO_COR_HT,
+    GENEBASS_VARIANT_MT,
+    MAX_REF_MAF,
+    REQUESTER_PAYS_PROJECT,
+    TMP_BUCKET,
+    Z_AT_P0,
+    get_scallion_gene_list_path,
+    get_scallion_gene_pairs_path,
+    get_scallion_gene_table_path,
+    get_scallion_run_path,
+)
+
+# process_gene and everything it calls run on Hail Batch workers through j.call, which ships only the
+# functions defined in this file. They must not use anything imported from utils in their bodies:
+# paths and settings reach them as arguments.
 
 
 # ---------------------------------------------------------------------------
@@ -97,94 +113,95 @@ def _chi2_sf(x, dof):
 
 
 # ---------------------------------------------------------------------------
-# ClinVar-derived class priors
+# Reference pLoF effect (constants in utils/resources.py)
 # ---------------------------------------------------------------------------
-def estimate_lof_concordance(p_class, p_floor, p_ceiling):
+#   MAX_REF_MAF  pLoF variants above this minor-allele frequency are left out of the reference. The
+#                Genebass burden test that selects the gene-trait pairs used maxMAFforGroupTest = 0.01
+#                (Karczewski et al. 2022, STAR Methods), so the reference describes the same variants.
+#                Without it one common variant can carry all the weight (LPL S447X, 10%, gain of function).
+#   Z_AT_P0      Genebass reports SE = 0 where the P value underflows to 0. Such a variant would get
+#                infinite weight and turn the reference into NaN. Its SE is set to |BETA| / Z_AT_P0,
+#                the largest SE compatible with P = 0 in double precision. Reference pLoF variants only.
+
+
+def _trait_key(df):
+    return df["phenocode"] + "_" + df["coding"].fillna("")
+
+
+def bound_zero_se(df, z_at_p0=Z_AT_P0):
+    """Replace SE = 0 (P underflowed to 0) by |BETA| / z_at_p0. Adds the flag column `se_bounded`."""
+    df = df.copy()
+    zero = (df["SE"] == 0) & np.isfinite(df["BETA"]) & (df["BETA"] != 0)
+    df["se_bounded"] = zero
+    df.loc[zero, "SE"] = df.loc[zero, "BETA"].abs() / z_at_p0
+    return df
+
+
+def build_plof_reference(var_plof, trait_keys, max_ref_maf=MAX_REF_MAF):
     """
-    Convert a raw ClinVar pathogenicity rate for a variant class into a
-    background-corrected "LoF concordance index" in [0, 1].
+    Reference pLoF effect per trait: inverse-variance-weighted mean of the single-variant pLoF effects.
 
-    p_floor and p_ceiling as that noise floor and achievable ceiling and linearly rescaling
-    removes most of the shared bias.
-        concordance = clip((p_class - p_floor) / (p_ceiling - p_floor), 0, 1)
+    var_plof    one row per pLoF variant x trait: markerID, key, BETA, SE, AC, AF
+    trait_keys  the traits of the gene, in the order the scorer uses; a trait with no usable pLoF
+                variant gets NaN and is masked by the scorer
+    max_ref_maf frequency ceiling on min(AF, 1 - AF), per trait (0.5 = no ceiling)
 
-    p_class:    (Likely_pathogenic + Pathogenic) / total for the class of
-                interest (e.g. Missense).
-    p_floor:    same quantity for a class with ~no true functional impact
-                (Synonymous is the classic choice; average with "Other" if
-                you want a slightly more conservative floor).
-    p_ceiling:  same quantity for the reference "definitely disruptive" class
-                (LoF here) -- NOT assumed to be 1.0.
+    Returns (reference, per_variant): the reference indexed by key with BETA_meta, SE_meta, n_variants
+    and audit columns, and the input rows with the flags `above_maf`, `se_bounded`, `used`, `weight`.
     """
-    if p_ceiling <= p_floor:
-        raise ValueError("p_ceiling must exceed p_floor")
-    return float(np.clip((p_class - p_floor) / (p_ceiling - p_floor), 0.0, 1.0))
+    v = var_plof.copy()
+    v["maf"] = np.minimum(v["AF"], 1.0 - v["AF"])
+    v["above_maf"] = v["maf"] > max_ref_maf
+    v = bound_zero_se(v)
+    v["used"] = ~v["above_maf"] & np.isfinite(v["BETA"]) & np.isfinite(v["SE"]) & (v["SE"] > 0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        v["weight"] = np.where(v["used"], 1.0 / v["SE"] ** 2, 0.0)
 
-def class_prior_weights(
-    concordance,
-    delta_values=(1.0, 0.0, -1.0, 0.5, -0.5),
-    anti_floor=0.02,
-    partial_share=0.35,
-):
-    """
-    Expand a scalar LoF-concordance index (see estimate_lof_concordance) into
-    a component_weights vector over `delta_values`, ready to pass into
-    compute_scallion_scores.
-
-    concordance:    prior probability mass assigned to the LoF-concordant side
-                    of the mixture (delta > 0), in [0, 1].
-    anti_floor:     minimum prior mass reserved for the anti-concordant side
-                    (delta < 0). A pathogenicity rate alone can't distinguish
-                    "not damaging" from "damaging via dominant-negative /
-                    gain-of-function" (opposite direction to LoF), so this
-                    keeps that side from being silently zeroed out. Raise it
-                    for genes/gene sets with known GOF or dominant-negative
-                    mechanisms.
-    partial_share:  fraction of the concordant mass assigned to the +0.5
-                    (partial LoF) component rather than +1 (full LoF); the
-                    same split is mirrored on the anti side. 0 -> all mass on
-                    the +-1 components, 1 -> all mass on the +-0.5 components.
-
-    Returns an array aligned to `delta_values`, summing to 1.
-    """
-    concordance = float(np.clip(concordance, 0.0, 1.0))
-    anti_floor = float(np.clip(anti_floor, 0.0, 1.0))
-    concordant_mass = concordance * (1.0 - anti_floor)
-    null_mass = 1.0 - concordant_mass - anti_floor
-
-    lookup = {
-        1.0: concordant_mass * (1.0 - partial_share),
-        0.5: concordant_mass * partial_share,
-        0.0: null_mass,
-        -0.5: anti_floor * partial_share,
-        -1.0: anti_floor * (1.0 - partial_share),
-    }
-
-    weights = np.empty(len(delta_values))
-    for i, d in enumerate(delta_values):
-        matches = [k for k in lookup if np.isclose(k, d)]
-        if not matches:
-            raise ValueError(
-                f"class_prior_weights has no slot for delta={d}; only "
-                f"{{1, 0.5, 0, -0.5, -1}} are supported by default. Extend "
-                f"`lookup` above if you use custom delta_values."
-            )
-        weights[i] = lookup[matches[0]]
-    return weights / weights.sum()
+    rows = []
+    for key in trait_keys:
+        t = v[v["key"] == key]
+        u = t[t["used"]]
+        row = {"key": key, "BETA_meta": np.nan, "SE_meta": np.nan, "n_variants": len(u),
+               "n_variants_all": len(t), "n_above_maf": int(t["above_maf"].sum()),
+               "n_se_bounded": int((t["se_bounded"] & t["used"]).sum()),
+               "top_weight_share": np.nan, "top_variant": None, "top_AF": np.nan}
+        if len(u):
+            sw = u["weight"].sum()
+            with np.errstate(divide="ignore", invalid="ignore"):
+                row["BETA_meta"] = (u["BETA"] * u["weight"]).sum() / sw
+                row["SE_meta"] = np.sqrt(1.0 / sw)
+                top = u.loc[u["weight"].idxmax()]
+                row["top_weight_share"] = top["weight"] / sw
+            row["top_variant"], row["top_AF"] = top["markerID"], top["AF"]
+        rows.append(row)
+    return pd.DataFrame(rows).set_index("key"), v
 
 
 # ---------------------------------------------------------------------------
 # VariantMT and pheno corr processing
 # ---------------------------------------------------------------------------
-def filter_variant_matrix(var_path: str, gene: str, pheno_coding_keys, save_path: str):
-    """Filter variant-level matrix for given gene and pheno_coding_keys."""
+def filter_variant_matrix(var_path: str, gene: str, pheno_coding_keys, save_path: str,
+                          region: str = None, aliases=None):
+    """
+    Single-variant results of one gene for its traits: missense and pLoF variants, one row per
+    variant x trait, as two pandas tables.
+
+    region   "chr:start-end" (both ends included): the interval Genebass gives the gene, taken from the
+             gene table. Without a region the gene is looked up by symbol in GENCODE v29
+             (hl.experimental.get_gene_intervals), which fails for symbols renamed after v29 and returns
+             another gene for reused symbols.
+    aliases  gene labels accepted in the variant table. Genebass labels some variants with the earlier
+             symbol of the gene (VARS for VARS1, HIST1H2BE for H2BC6, H2AFV for H2AZ2). Default: [gene].
+    """
     var_mt = hl.read_matrix_table(var_path)
-    
-    var_mt_filtered = hl.filter_intervals(
-        var_mt, 
-        hl.experimental.get_gene_intervals(gene_symbols=[gene], reference_genome='GRCh38') 
-    )
-    
+    aliases = list(aliases) if aliases else [gene]
+
+    if region:
+        intervals = [hl.parse_locus_interval(f"[{region}]", reference_genome='GRCh38')]
+    else:
+        intervals = hl.experimental.get_gene_intervals(gene_symbols=[gene], reference_genome='GRCh38')
+    var_mt_filtered = hl.filter_intervals(var_mt, intervals)
+
     var_mt_filtered = var_mt_filtered.filter_cols(
         hl.literal(pheno_coding_keys).contains(
             hl.struct(phenocode=var_mt_filtered.phenocode, coding=var_mt_filtered.coding)
@@ -194,53 +211,21 @@ def filter_variant_matrix(var_path: str, gene: str, pheno_coding_keys, save_path
     missense_annots = ["missense"]
     plof_annots = ["pLoF"]
     var_mt_filtered = var_mt_filtered.filter_rows(
-        (var_mt_filtered.gene == gene)
+        hl.literal(aliases).contains(var_mt_filtered.gene)
         & (hl.literal(missense_annots + plof_annots).contains(var_mt_filtered.annotation))
     )
     var_mt_filtered_ht = var_mt_filtered.entries()
     var_mt_filtered_ht = var_mt_filtered_ht.naive_coalesce(10)
     var_mt_filtered_ht = var_mt_filtered_ht.checkpoint(save_path, overwrite=True)
     var_mt_filtered_ht = var_mt_filtered_ht.key_by()
-    
-    var_missense = var_mt_filtered_ht.filter(
-        hl.literal(missense_annots).contains(var_mt_filtered_ht.annotation)
-    )
 
-    var_missense = var_missense.select("markerID", "phenocode", "coding", "BETA", "SE", "AC", "AF")
-    #var_missense.export(f"gs://aou_amc/tmp/scallion_v2/var_missense_{gene}.csv")
-    var_missense = var_missense.to_pandas()#.drop(columns=["locus", "alleles"])
-    var_missense['key'] = var_missense["phenocode"] + "_" + var_missense["coding"].fillna("")
+    fields = ["markerID", "gene", "annotation", "phenocode", "coding", "BETA", "SE", "AC", "AF", "Pvalue"]
+    variants = var_mt_filtered_ht.select(*fields).to_pandas()
+    variants['key'] = _trait_key(variants)
+    var_missense = variants[variants.annotation.isin(missense_annots)].drop(columns="annotation")
+    var_plof = variants[variants.annotation.isin(plof_annots)].drop(columns="annotation")
 
-    var_plof_entries = var_mt_filtered_ht.filter(
-        hl.literal(plof_annots).contains(var_mt_filtered_ht.annotation)
-    )
-    
-    var_plof = var_plof_entries.group_by(
-        var_plof_entries.phenocode, 
-        var_plof_entries.coding
-    ).aggregate(
-        # Inverse variance weights: w_i = 1/SE_i^2
-        # Weighted beta: sum(BETA_i * w_i) / sum(w_i)
-        # Weighted SE: sqrt(1 / sum(w_i))
-        sum_weights = hl.agg.sum(1.0 / (var_plof_entries.SE ** 2)),
-        weighted_beta_sum = hl.agg.sum(var_plof_entries.BETA / (var_plof_entries.SE ** 2)),
-        n_variants = hl.agg.count()
-    )
-    
-    var_plof = var_plof.annotate(
-        BETA_meta = var_plof.weighted_beta_sum / var_plof.sum_weights,
-        SE_meta = hl.sqrt(1.0 / var_plof.sum_weights)
-    )
-
-    var_plof = var_plof.key_by()
-    var_plof = var_plof.select(
-        "phenocode", "coding", "BETA_meta", "SE_meta", "n_variants"
-    )
-    #var_plof.export(f"gs://aou_amc/tmp/scallion_v2/var_plof_{gene}.csv")    
-    var_plof = var_plof.to_pandas()
-    var_plof['key'] = var_plof["phenocode"] + "_" + var_plof["coding"].fillna("")
-
-    return var_mt_filtered_ht, var_missense, var_plof
+    return var_mt_filtered_ht, var_missense.reset_index(drop=True), var_plof.reset_index(drop=True)
 
 def get_gene_phenotype_correlations(gene_ht_path, phenos_cor_path: str, gene: str):
     """Get phenotype correlations for a given gene."""
@@ -317,15 +302,6 @@ def compute_scallion_scores(
     mask_missing: bool = True,
     min_traits: int = 3,
     delta_values=(+1.0, 0.0, -1.0, +0.5, -0.5),
-    component_weights=False,               # prior over the 5 mixture components
-                                           # (order = delta_values). None -> uniform.
-                                           # Build one from ClinVar class rates via
-                                           # class_prior_weights(estimate_lof_concordance(...)).
-    sigma_mode: str = "delta_scaled",   # "delta_scaled" (default, v1 behavior)
-                                        # or "legacy_combined" (v2 behavior:
-                                        # single Sigma from sqrt(se_miss^2+se_lof^2),
-                                        # same for every mixture component)
-                                        # or "missense_only" (no LoF uncertainty, single Sigma = se_miss @ P @ se_miss)
     abs_ridge: float = 1e-10,
     rel_ridge: float = 1e-6,
     fit_dof=None,                         # dof for fit_pvalue; default k (traits used)
@@ -354,22 +330,9 @@ def compute_scallion_scores(
     assert P.shape == (T, T)
 
     # --- mixture prior over components -------------------------------------
-    if not component_weights:
-        log_w = np.zeros(n_comp)
-    else:
-        p_lof = 0.9438
-        p_missense = 0.2965
-        p_floor = 0.0890   # Synonymous
-        
-        concordance = estimate_lof_concordance(p_missense, p_floor, p_lof)
-        print(f"Missense LoF concordance index (background-corrected): {concordance:.3f}")
-        weights = class_prior_weights(concordance)
-        print("component_weights (order = [+1, 0, -1, +0.5, -0.5]):")
-        print(" ", weights)
-
-        w = np.asarray(weights, dtype=float)
-        assert w.shape == (n_comp,) and np.all(w > 0)
-        log_w = np.log(w / w.sum())
+    # Uniform: the run writes the five log-likelihoods, and the empirical-Bayes prior is fitted to
+    # them and applied afterwards (scallion/build_tables.py).
+    log_w = np.zeros(n_comp)
 
     P = (P + P.T) / 2.0
     gene_P_repaired = False
@@ -454,32 +417,14 @@ def compute_scallion_scores(
         reg_events = []
         rel_jitters = []
 
-        if sigma_mode == "legacy_combined":
-            # v2-style: one Sigma for all components, built from the
-            # quadrature-combined SE (LoF uncertainty added in full,
-            # not scaled by delta^2)
-            se_total_i = np.sqrt(se_i ** 2 + se_lof_i ** 2)
-            S_total = _scaled_cov(se_total_i, P_i)
-            L, logdet, ev, rj = _chol_logdet(S_total, abs_ridge, rel_ridge)
-            we, Ve = np.linalg.eigh((S_total + S_total.T) / 2.0)
-            chol_cache = {d2: (L, logdet) for d2 in uniq_d2}
-            eig_cache = {d2: (we, Ve) for d2 in uniq_d2}
-            reg_events.append(ev)
-            rel_jitters.append(rj)
-        elif sigma_mode == "delta_scaled": # This is the version that includes lof_uncertainty
-            S_lof = _scaled_cov(se_lof_i, P_i)
-            for d2 in uniq_d2:
-                Sig = S_miss + d2 * S_lof
-                L, logdet, ev, rj = _chol_logdet(Sig, abs_ridge, rel_ridge)
-                chol_cache[d2] = (L, logdet)
-                eig_cache[d2] = np.linalg.eigh((Sig + Sig.T) / 2.0)  # (w, V)
-                reg_events.append(ev)
-                rel_jitters.append(rj)
-        else:
-            L, logdet, ev, rj = _chol_logdet(S_miss, abs_ridge, rel_ridge)
-            we, Ve = np.linalg.eigh((S_miss + S_miss.T) / 2.0)
-            chol_cache = {d2: (L, logdet) for d2 in uniq_d2}
-            eig_cache = {d2: (we, Ve) for d2 in uniq_d2}
+        # Sigma = missense covariance + delta^2 * pLoF covariance: the uncertainty of the
+        # reference pLoF effect enters scaled by delta^2
+        S_lof = _scaled_cov(se_lof_i, P_i)
+        for d2 in uniq_d2:
+            Sig = S_miss + d2 * S_lof
+            L, logdet, ev, rj = _chol_logdet(Sig, abs_ridge, rel_ridge)
+            chol_cache[d2] = (L, logdet)
+            eig_cache[d2] = np.linalg.eigh((Sig + Sig.T) / 2.0)  # (w, V)
             reg_events.append(ev)
             rel_jitters.append(rj)
 
@@ -556,35 +501,33 @@ def process_gene(
     phenos_cor_path: str,
     var_path: str,
     results_prefix: str,
-    permute: bool = True,
-    permute_seed: int = None,
-    component_weights: bool = False,
-    sigma_mode: str = "legacy_combined",
     rel_ridge: float = 1e-6,
     min_traits: int = 1,
+    region: str = None,
+    aliases=None,
+    gene_id: str = None,
+    max_ref_maf: float = MAX_REF_MAF,
 ):
     """Run full pipeline for a single gene.
 
     Parameters
     ----------
-    permute : bool
-        If True, randomly shuffle the LoF beta vector (var_plof_pd['BETA_meta'])
-        before scoring. Useful as a null/permutation control. A length-1 vector
-        is unaffected by shuffling.
-    permute_seed : int, optional
-        Seed for the permutation, for reproducibility. If None, uses global RNG state.
-    component_weights : bool
-        If True, use a prior over the 5 mixture components (built from ClinVar
-        concordance) instead of uniform weighting. Passed through to
-        compute_scallion_scores.
-    sigma_mode : str
-        Sigma construction mode; one of "delta_scaled", "legacy_combined",
-        "missense_only". Passed through to compute_scallion_scores.
     rel_ridge : float
         Relative ridge regularization term. Passed through to compute_scallion_scores.
     min_traits : int
         Minimum number of traits required per gene. Passed through to
         compute_scallion_scores.
+    region, aliases, gene_id : from the gene table (see filter_variant_matrix).
+    max_ref_maf : frequency ceiling of the reference pLoF variants (see build_plof_reference).
+
+    Outputs, under results_prefix
+    -----------------------------
+    {gene}.csv                       scores (only when the gene could be scored)
+    status/{gene}.tsv                one row: what happened to the gene and why
+    inputs/{gene}_missense.tsv       missense estimates as scored (variant x trait)
+    inputs/{gene}_plof_variants.tsv  every pLoF variant x trait with its flags and weight
+    inputs/{gene}_plof.tsv           reference pLoF effect per trait
+    inputs/{gene}_pcor.tsv           phenotype correlation, long
     """
     hl.init(
         master='local[4]',
@@ -594,32 +537,70 @@ def process_gene(
         worker_cores=4,
         default_reference="GRCh38",
     )
-    
+    base = results_prefix.rstrip('/')
+    status = {"gene_symbol": gene, "gene_id": gene_id, "region": region,
+              "aliases": ",".join(aliases) if aliases else gene,
+              "max_ref_maf": max_ref_maf,
+              "status": "started"}
+
+    def write_tsv(df, path, index=False):
+        with hl.hadoop_open(path, "w") as f:
+            df.to_csv(f, sep="\t", index=index, float_format="%.17g")
+
+    def finish(outcome):
+        status["status"] = outcome
+        write_tsv(pd.DataFrame([status]), f"{base}/status/{gene}.tsv")
+        print(f"[status] {gene}: {outcome}  {status}")
+
     pheno_coding_keys, blof_pd, pivot_matrix = get_gene_phenotype_correlations(
         gene_ht_path=gene_ht_path,
         phenos_cor_path=phenos_cor_path,
         gene=gene,
     )
     blof_pd = blof_pd.sort_values("key")
+    trait_keys = list(blof_pd.key)
+    status["n_traits"] = len(trait_keys)
+    assert trait_keys == list(pivot_matrix.index) == list(pivot_matrix.columns), \
+        "Trait order differs between the selected traits and the correlation matrix."
 
     save_path = f"{results_prefix}/tmp/{gene}_variants.mt"
     _, var_missense_pd, var_plof_pd = filter_variant_matrix(
-        var_path, gene, pheno_coding_keys, save_path
+        var_path, gene, pheno_coding_keys, save_path, region=region, aliases=aliases
     )
+    status["n_missense_variants"] = int(var_missense_pd.markerID.nunique())
+    status["n_plof_variants"] = int(var_plof_pd.markerID.nunique())
+    status["gene_labels_missense"] = ",".join(sorted(var_missense_pd.gene.unique()))
+    status["gene_labels_plof"] = ",".join(sorted(var_plof_pd.gene.unique()))
 
-    var_missense_pd = var_missense_pd.sort_values("key")
-    var_plof_pd = var_plof_pd.sort_values("key")
+    # --- reference pLoF effect --------------------------------------------------------------
+    plof_ref, plof_variants = build_plof_reference(var_plof_pd, trait_keys, max_ref_maf)
+    status["n_plof_variants_used"] = int(plof_variants.loc[plof_variants.used, "markerID"].nunique())
+    status["n_plof_variants_above_maf"] = int(plof_variants.loc[plof_variants.above_maf, "markerID"].nunique())
+    status["n_plof_se_bounded"] = int((plof_variants.se_bounded & plof_variants.used).sum())
+    has_ref = np.isfinite(plof_ref.BETA_meta) & np.isfinite(plof_ref.SE_meta) & (plof_ref.SE_meta > 0)
+    status["n_traits_with_reference"] = int(has_ref.sum())
+    status["max_top_weight_share"] = float(plof_ref.top_weight_share.max()) if has_ref.any() else np.nan
 
-    assert (
-        blof_pd.shape[0]
-        == len(var_missense_pd.key.unique())
-        == len(var_plof_pd.key.unique())
-        == pivot_matrix.shape[0]
-    ), "Row counts do not match across datasets."
+    pcor_long = pivot_matrix.stack().rename("entry").rename_axis(["i_key", "j_key"]).reset_index()
+    write_tsv(pcor_long, f"{base}/inputs/{gene}_pcor.tsv")
+    write_tsv(plof_variants, f"{base}/inputs/{gene}_plof_variants.tsv")
+    write_tsv(plof_ref.reset_index(), f"{base}/inputs/{gene}_plof.tsv")
 
-    assert (
-        list(var_plof_pd.key) == list(var_missense_pd.key.unique()) == list(pivot_matrix.index)
-    ), "Phenocode order mismatch between plof, missense, or pivot_matrix."
+    if var_missense_pd.empty:
+        return finish("no_missense_variants")
+    if var_plof_pd.empty:
+        return finish("no_plof_variants")
+    if not has_ref.any():
+        return finish("no_plof_reference")
+
+    # --- missense estimates -----------------------------------------------------------------
+    # A missense estimate with SE = 0 is masked by the scorer (the trait is not used for that variant).
+    # Bounding it like the pLoF variants was tried and not adopted: these are
+    # common variants with extreme z, which the five values of delta fit poorly (PCSK9 R46L then
+    # fails the fit QC, and 19 common variants in UGT1A5, LPA and others enter at +1 or -1).
+    status["n_missense_se_zero"] = int((var_missense_pd.SE == 0).sum())
+    write_tsv(var_missense_pd[["markerID", "key", "BETA", "SE", "AC", "AF"]],
+              f"{base}/inputs/{gene}_missense.tsv")
 
     ac_mean_missense = (
         var_missense_pd
@@ -631,23 +612,18 @@ def process_gene(
         var_missense_pd
         .pivot(index='markerID', columns='key', values='BETA')
         .astype(float)
+        .reindex(columns=trait_keys)
     )
     missense_se_pd = (
         var_missense_pd
         .pivot(index='markerID', columns='key', values='SE')
         .astype(float)
+        .reindex(columns=trait_keys)
     )
 
-    beta_lof = var_plof_pd['BETA_meta'].values
-    se_lof = var_plof_pd['SE_meta'].values
-    
-    if permute:
-        print('Running permutation')
-        rng = np.random.default_rng(permute_seed)
-        idx = rng.permutation(len(beta_lof))
-        beta_lof = beta_lof[idx]
-        se_lof = se_lof[idx]
-    
+    beta_lof = plof_ref['BETA_meta'].values
+    se_lof = plof_ref['SE_meta'].values
+
     df_scores = compute_scallion_scores(
         gene=gene,
         beta_lof=beta_lof,
@@ -657,12 +633,12 @@ def process_gene(
         missense_ses=missense_se_pd,
         mask_missing=True,
         min_traits=min_traits,
-        component_weights=component_weights,
-        sigma_mode=sigma_mode,
         rel_ridge=rel_ridge,
     )
 
     df_scores = df_scores.merge(ac_mean_missense, on='markerID', how='left')
+    status["n_scored"] = int((df_scores.traits_used > 0).sum())
+    status["max_traits_used"] = int(df_scores.traits_used.max())
     print(df_scores)
     out_path = f"{results_prefix}/{gene}.csv"
     df_scores_ht = hl.Table.from_pandas(df_scores)
@@ -671,48 +647,37 @@ def process_gene(
     except:
         out_path = f"{results_prefix}/{gene}_retry.ht"
         df_scores_ht.export(out_path)
-    
+
     print(f"[✔] Saved results for {gene} → {out_path}")
+    finish("scored")
 
 def main(args):
     hl.init(
         app_name='Running scallion',
         idempotent=True,
-        tmp_dir='gs://aou_tmp',
+        tmp_dir=TMP_BUCKET,
         default_reference="GRCh38",
-        gcs_requester_pays_configuration="aou-neale-gwas",
+        gcs_requester_pays_configuration=REQUESTER_PAYS_PROJECT,
         log="/run_scallion.log",
     )
 
-    genebass_gene_path      = "gs://ukbb-exome-public/500k/results/results.mt"
-    phenos_cor_path         = "gs://ukbb-exome-public/500k/qc/correlation_table_phenos_500k.ht"
-    var_path                = "gs://ukbb-exome-public/500k/results/variant_results.mt"
-    results_prefix_base     = "gs://aou_amc/scallion/results_final"
-    results_prefix          = f"{results_prefix_base}/{args.analysis_name}".rstrip('/') + '/'
-    save_out_ht             = 'gs://aou_amc/scallion/data/scallion_data_training/pLoF_genebass_significant.ht'
+    phenos_cor_path         = GENEBASS_PHENO_COR_HT
+    var_path                = GENEBASS_VARIANT_MT
+    results_prefix          = get_scallion_run_path(args.analysis_name)
+    save_out_ht             = get_scallion_gene_pairs_path()
 
-    # --- Load or compute significant genes ---
-    if not hl.hadoop_exists(save_out_ht):
-        gene_mt_clean = filter_gene_matrix(genebass_gene_path, phenos_cor_path, pval_threshold=2.5e-6)
-        _, plof_genes = get_significant_genes(gene_mt_clean, save_out_ht, mode=args.scallion_mode)
+    # --- Gene-trait pairs and gene list: written by scallion/scallion_inputs.py --select-pairs ---
+    genes_lof_path = get_scallion_gene_list_path(args.scallion_mode)
+    for path in [save_out_ht, genes_lof_path]:
+        assert hl.hadoop_exists(path), f"{path} not found: run scallion/scallion_inputs.py --select-pairs first"
 
-    if not args.run_scallion:
-        return
-    
     # --- Override gene list from CLI if provided ---
     if args.genes:
         plof_genes = args.genes
         print(f"Using manually specified genes: {plof_genes}")
-    elif args.search_best_scallion:
-        path_data = 'gs://aou_amc/scallion/data/experiments/clinvar_groundtruth/high_deleterious_missense.csv'
-        genes_high = pd.read_csv(path_data, sep = '\t').gene.tolist()
-        path_data = 'gs://aou_amc/scallion/data/experiments/clinvar_groundtruth/low_deleterious_missense.csv'
-        genes_low = pd.read_csv(path_data, sep = '\t').gene.tolist()
-        plof_genes = genes_high + genes_low
     else:
-        genes_lof_path = ".".join(save_out_ht.rsplit(".", 1)[:-1]) + f"_{args.scallion_mode}.txt"
         plof_genes = pd.read_csv(genes_lof_path, header=None)[0].tolist()
-        print(f"Loaded {len(plof_genes)} genes from cache.")
+        print(f"Loaded {len(plof_genes)} genes from {genes_lof_path}.")
 
     # --- Test mode ---
     if args.test:
@@ -726,14 +691,26 @@ def main(args):
         print("Nothing to do.")
         return
 
+    # --- Gene table: Genebass region, Ensembl ID and accepted gene labels per gene ---
+    # Built by scallion/scallion_inputs.py. Genes marked include = False there
+    # (read-through genes whose variants belong to other genes) are not run.
+    with hl.hadoop_open(args.gene_table) as f:
+        gene_table = pd.read_csv(f, sep="\t").set_index("gene_symbol")
+    missing = [g for g in plof_genes if g not in gene_table.index]
+    assert not missing, f"Genes absent from {args.gene_table}: {missing}"
+    excluded = [g for g in plof_genes if not gene_table.loc[g, "include"]]
+    for g in excluded:
+        print(f"Not run (gene table): {g}: {gene_table.loc[g, 'note']}")
+    plof_genes = [g for g in plof_genes if g not in excluded]
+
     # --- Submit Hail Batch jobs ---
-    backend = hb.ServiceBackend(
-        billing_project="all-by-aou",
-        remote_tmpdir="gs://aou_tmp/v8/",
-    )
+    backend_kwargs = {"remote_tmpdir": f"{TMP_BUCKET}/v8/"}
+    if args.billing_project:                 # otherwise the billing project of the Hail config
+        backend_kwargs["billing_project"] = args.billing_project
+    backend = hb.ServiceBackend(**backend_kwargs)
     b = hb.Batch(
-        name="scallion run it",
-        requester_pays_project="aou-neale-gwas",
+        name=f"scallion run it {args.analysis_name}".strip(),
+        requester_pays_project=REQUESTER_PAYS_PROJECT,
         backend=backend,
     )
 
@@ -750,28 +727,25 @@ def main(args):
             phenos_cor_path,
             var_path,
             results_prefix,
-            permute=args.permute,
-            permute_seed=args.permute_seed,
-            component_weights=args.component_weights,
-            sigma_mode=args.sigma_mode,
             rel_ridge=args.rel_ridge,
             min_traits=args.min_traits,
+            region=gene_table.loc[gene, "region"],
+            aliases=gene_table.loc[gene, "aliases"].split(","),
+            gene_id=gene_table.loc[gene, "gene_id"],
+            max_ref_maf=args.max_ref_maf,
         )
 
-    b.run()
+    b.run(wait=not args.no_wait)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Run scallion.')
     
-    parser.add_argument('--run-scallion',
-                        action='store_true', 
-                        help='Run scallion')
-    
     parser.add_argument('--scallion-mode',
                 type=str,
                 choices=['multi', 'single'],
-                help='Use first 3 genes for testing')
+                default='single',
+                help='Gene list to score, as selected by scallion_inputs.py: every gene with a significant pLoF trait (single, default) or only genes with more than one (multi)')
     
     parser.add_argument('--overwrite',
                         help='Overwrite scallion results', 
@@ -784,38 +758,15 @@ if __name__ == '__main__':
     
     parser.add_argument('--analysis-name',
                     type=str,
-                    default='',
-                    help='Suffix appended to results_prefix, e.g. "run2" or "test_v1"')
+                    required=True,
+                    help='Name of the run; results go to scallion/runs/{analysis-name}/ under ROOT (utils/resources.py)')
     
     parser.add_argument('--test', 
                         action='store_true', 
                         help='Use first 3 genes for testing')
     
-    parser.add_argument('--search-best-scallion', 
-                        action='store_true', 
-                        help='Use first 3 genes for testing')
-    
 
     #--- Scallion arguments ---#
-    parser.add_argument('--permute',
-                    action='store_true',
-                    help='Randomly shuffle the LoF beta/SE vectors before scoring (null control)')
-
-    parser.add_argument('--permute-seed',
-                    type=int,
-                    default=999,
-                    help='Seed for the permutation, for reproducibility')
-
-    parser.add_argument('--component-weights',
-                    action='store_true',
-                    help='Use prior over mixture components (built from ClinVar concordance) instead of uniform')
-
-    parser.add_argument('--sigma-mode',
-                    type=str,
-                    choices=['delta_scaled', 'legacy_combined', 'missense_only'],
-                    default='delta_scaled',
-                    help='Sigma construction mode for compute_scallion_scores')
-
     parser.add_argument('--rel-ridge',
                     type=float,
                     default=1e-6,
@@ -826,5 +777,25 @@ if __name__ == '__main__':
                     default=1,
                     help='Minimum number of traits required per gene')
     
+    #--- Data access and reference pLoF effect ---#
+    parser.add_argument('--gene-table',
+                    type=str,
+                    default=get_scallion_gene_table_path("gene_table"),
+                    help='TSV with gene_symbol, gene_id, region, aliases, include, note')
+
+    parser.add_argument('--max-ref-maf',
+                    type=float,
+                    default=MAX_REF_MAF,
+                    help='Frequency ceiling for reference pLoF variants (0.5 = none)')
+
+    parser.add_argument('--billing-project',
+                    type=str,
+                    default=None,
+                    help='Hail Batch billing project (default: the one in the Hail config)')
+
+    parser.add_argument('--no-wait',
+                    action='store_true',
+                    help='Submit the batch and return without waiting for it')
+
     args = parser.parse_args()
     main(args)
