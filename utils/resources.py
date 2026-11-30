@@ -1,0 +1,157 @@
+import os
+
+##################### ROOT PATHS #####################
+ROOT = os.environ.get("RVAS_MANUSCRIPT_ROOT", "gs://aou_amc/scallion_publication/").rstrip("/")
+EXTERNAL_ROOT = f"{ROOT}/external"            # raw third-party files
+PROCESSED_ROOT = f"{ROOT}/processed"          # written by process_data/
+SCALLION_ROOT = f"{ROOT}/scallion"                # scallionML and weighted burden get their own folder
+TMP_BUCKET = "gs://aou_tmp"
+LOCAL_CACHE = "data"                      # git-ignored; copies of the many small per-gene run files
+
+##################### GENEBASS (public) #####################
+GENEBASS_GENE_MT = "gs://ukbb-exome-public/500k/results/results.mt"
+GENEBASS_VARIANT_MT = "gs://ukbb-exome-public/500k/results/variant_results.mt"
+GENEBASS_PHENO_COR_HT = "gs://ukbb-exome-public/500k/qc/correlation_table_phenos_500k.ht"
+REQUESTER_PAYS_PROJECT = "aou-neale-gwas"
+
+##################### SCALLION PARAMETERS #####################
+SCALLION_RUN = "scallion_final"           # analysis name of the scoring run the tables are built from
+PLOF_PVALUE_THRESHOLD = 2.5e-6            # pLoF burden P value that selects a gene-trait pair
+MAX_REF_MAF = 0.01                        # frequency ceiling of the pLoF variants in the reference effect
+Z_AT_P0 = 38.47                           # largest |z| with a non-zero P value in double precision
+
+DELTA = (1.0, 0.5, 0.0, -0.5, -1.0)       # missense effect relative to the pLoF effect, per class
+LOGPDF_COLS = ["logpdf_lof", "logpdf_partial_lof", "logpdf_null", "logpdf_partial_anti", "logpdf_anti"]
+CLASS_COLS = ["p_lof", "p_partial_lof", "p_null", "p_partial_anti", "p_anti"]
+SCORE = "scallion_mean_eb"                # the Scallion score: posterior mean of delta, EB prior
+
+FIT_ALPHA = 1e-3                          # QC: goodness-of-fit P value of a scored variant
+MAX_REL_JITTER = 1e-2                     # QC: regularization relative to the mean variance
+HQ_LR_SPREAD = 1.0                        # informative: largest minus smallest log-likelihood
+HQ_STRICT_LR_SPREAD = 2.0
+AT_PRIOR_KL = 0.05                        # posterior indistinguishable from the prior below this KL
+PLOF_LIKE, GOF_LIKE = 0.5, -0.25          # descriptive cut-offs: LoF-like and opposite direction
+
+# Variant effect predictors attached to the score table
+VSM_COLS = ["AM", "mcap", "esm1b", "gmvp", "phylop", "sift", "cadd", "cpt", "gpn_msa", "ESM_1v", "EVE",
+            "popEVE", "PAI3D", "MisFit_D", "MisFit_S", "mpc", "polyphen"]
+
+
+##################### RAW SOURCES (public, read in place) #####################
+GENEBASS_VEP_HT = "gs://ukbb-exome-public/500k/results/vep.ht"
+VSM_PARQUET = ("gs://grohlicek/genetics_gym_vsm_all_content/full_analysis_tables/gene_aggregated/"
+               "variant_scores_all_outer_ensg_stats_eval.parquet")     # predictors, one row per (variant, Ensembl gene)
+ALPHAMISSENSE_HG38 = "gs://dm_alphamissense/AlphaMissense_hg38.tsv.gz"
+GNOMAD_CONSTRAINT = "gs://gcp-public-data--gnomad/release/4.1/constraint/gnomad.v4.1.constraint_metrics.tsv"
+CLINVAR_VERSION = "20250504"              # release of the gnomAD ClinVar resource
+GENCODE_V29_URL = ("https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_29/"
+                   "gencode.v29.annotation.gtf.gz")
+
+# Ensembl ID of the gene symbols the Genebass VEP table gives none for
+MISSING_GENE_IDS = {
+    "AC022414.1": "ENSG00000284762", "AC069368.1": "ENSG00000249240", "AC073896.1": "ENSG00000144785",
+    "AL136295.3": "ENSG00000259371", "ANGPTL2": "ENSG00000136859", "ANGPTL3": "ENSG00000132855",
+    "APBB3": "ENSG00000113108", "APOA1": "ENSG00000118137", "APOA5": "ENSG00000110243",
+    "ATP5MGL": "ENSG00000249222", "CAPZA3": "ENSG00000177938", "CCDC157": "ENSG00000187860",
+    "CCNA2": "ENSG00000145386", "CHST9": "ENSG00000154080", "CHTF18": "ENSG00000127586",
+    "CLIC3": "ENSG00000169583", "CTRL": "ENSG00000141086", "DND1": "ENSG00000256453",
+    "E2F4": "ENSG00000205250", "EIF6": "ENSG00000242372", "GP1BA": "ENSG00000185245",
+    "GPR151": "ENSG00000173250", "GPT": "ENSG00000167701", "HBA1": "ENSG00000206172",
+    "HSF4": "ENSG00000102878", "IFRD2": "ENSG00000214706", "INHBE": "ENSG00000139269",
+    "KLF1": "ENSG00000105610", "KLK11": "ENSG00000167757", "LRRC18": "ENSG00000165383",
+    "NDUFAF3": "ENSG00000178057", "NEURL2": "ENSG00000124257", "NIT1": "ENSG00000158793",
+    "PPP1R3D": "ENSG00000132825", "PSMB11": "ENSG00000222028", "RBM12": "ENSG00000244462",
+    "SPHK1": "ENSG00000176170", "STK16": "ENSG00000115661", "THAP11": "ENSG00000168286",
+    "TMEM102": "ENSG00000181284", "TNFSF13": "ENSG00000161955", "UGT1A1": "ENSG00000241635",
+    "UGT1A4": "ENSG00000244474", "UGT1A5": "ENSG00000288705", "UGT1A7": "ENSG00000244122",
+    "UGT1A9": "ENSG00000241119", "WDR6": "ENSG00000178252",
+}
+
+
+##################### EXTERNAL AND PROCESSED PATHS #####################
+def get_external_path(name: str):
+    """Raw third-party files that are on no public bucket (downloaded by process_data/build_references.py)."""
+    files = {
+        "gencode_v29_gtf": "gencode.v29.annotation.gtf.gz",
+    }
+    assert name in files, f"Name has to be from {list(files)}"
+    return f"{EXTERNAL_ROOT}/{files[name]}"
+
+
+def get_processed_path(name: str):
+    """Tables written by process_data/ and read by the sections."""
+    files = {
+        "gene_ids": "gene_symbol_to_ensg.tsv",                    # Genebass VEP symbol -> Ensembl ID
+        "gencode_v29": "gencode_v29_genes.parquet",               # gene names by Ensembl ID, GENCODE v29
+        "genebass_variants": "genebass_variants.tsv.bgz",         # every Genebass variant with its gene
+        "genebass_vsm": "genebass_w_vsm.tsv.gz",                  # Genebass missense variants with predictors
+        "clinvar_ht": "clinvar.ht",                               # ClinVar P/LP/B/LB, annotated
+        "clinvar_variants": "clinvar_variants.tsv.bgz",           # the columns of clinvar.ht used in the merge
+        "clinvar_vsm": "clinvar_w_vsm.tsv.gz",                    # ClinVar variants with predictors
+        "clinvar_priors": "clinvar_priors.csv",
+        "clinvar_high_enrichment": "clinvar_high_enrichment.tsv",
+        "clinvar_low_enrichment": "clinvar_low_enrichment.tsv",
+        "protein_bridge": "protein_bridge.parquet",               # (variant, gene) -> UniProt residue (AlphaMissense)
+    }
+    assert name in files, f"Name has to be from {list(files)}"
+    return f"{PROCESSED_ROOT}/{files[name]}"
+
+
+##################### SCALLION PATHS #####################
+def get_scallion_gene_pairs_path(extension: str = "ht"):
+    """Gene-trait pairs with a significant pLoF burden association (written by scallion_inputs.py)."""
+    return f"{SCALLION_ROOT}/gene_table/pLoF_genebass_significant.{extension}"
+
+
+def get_scallion_gene_list_path(mode: str = "single"):
+    """Selected gene symbols, one per line: 'single' = every gene, 'multi' = genes with several traits."""
+    return f"{SCALLION_ROOT}/gene_table/pLoF_genebass_significant_{mode}.txt"
+
+
+def get_scallion_gene_table_path(name: str = "gene_table"):
+    files = {
+        "selected_genes": "selected_genes.tsv",                   # gene, Ensembl ID, Genebass interval
+        "region_variants": "region_variants.tsv.bgz",             # single-variant rows in those intervals
+        "gene_pairs": "gene_phenotype_pairs.tsv",                 # the gene-trait pairs, as text
+        "gene_table": "scallion_gene_table.tsv",                  # read by run_scallion.py
+        "label_audit": "gene_label_audit.tsv",
+        "frequency_audit": "plof_frequency_audit.tsv",
+    }
+    assert name in files, f"Name has to be from {list(files)}"
+    return f"{SCALLION_ROOT}/gene_table/{files[name]}"
+
+
+def get_scallion_run_path(analysis_name: str = SCALLION_RUN):
+    """Folder of one scoring run: {gene}.csv, status/{gene}.tsv, inputs/{gene}_*.tsv."""
+    return f"{SCALLION_ROOT}/runs/{analysis_name}/"
+
+
+def get_scallion_table_path(name: str):
+    files = {
+        "run_status": "run_status.tsv",                           # outcome of every selected gene
+        "plof_reference": "plof_reference.tsv",                   # reference pLoF effect per gene-trait pair
+        "concatenated": "scallion_concatenated.tsv",              # every scored row, before QC
+        "concatenated_qc": "scallion_concatenated_qc.tsv",        # variants passing QC, with likelihoods
+        "priors": "priors.json",
+        "scores_vsm": "scallion_w_vsm_scallion_eb_dedup.tsv.gz",  # scores + predictors
+        "annotated": "scallion_annotated.parquet",                # the table every figure reads
+        "gene_summary": "gene_summary.tsv",
+    }
+    assert name in files, f"Name has to be from {list(files)}"
+    return f"{SCALLION_ROOT}/tables/{files[name]}"
+
+
+def get_scallion_null_path(name: str):
+    files = {
+        "counts": "null_counts.parquet",                          # gene x permutation x threshold
+        "validation": "null_validation.tsv",                      # per gene: agreement with the run
+        "by_threshold": "null_by_threshold.tsv",
+        "stats": "null_stats.json",
+    }
+    assert name in files, f"Name has to be from {list(files)}"
+    return f"{SCALLION_ROOT}/shuffled_null/{files[name]}"
+
+
+def get_scallion_results_path(result_type: str, name: str):
+    assert result_type in ["figures", "tables"], "Name has to be from ['figures', 'tables']"
+    return f"{SCALLION_ROOT}/results/{result_type}/{name}"

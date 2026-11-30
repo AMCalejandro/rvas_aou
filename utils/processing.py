@@ -1,5 +1,6 @@
 import os
-import hail as hl
+
+import pandas as pd
 
 def filter_gene_matrix(
     gene_mt_path,
@@ -23,6 +24,8 @@ def filter_gene_matrix(
     Returns:
         Filtered and cleaned MatrixTable.
     """
+
+    import hail as hl
 
     gene_mt = hl.read_matrix_table(gene_mt_path)
     
@@ -59,6 +62,8 @@ def get_significant_genes(mt,
                           n_partitions: int = 100, 
                           mode: str = 'multi'):
     """Extract non-sparse entries and return significant genes."""
+    import hail as hl
+
     ht = mt.entries()
     ht = ht.key_by('gene_symbol','phenocode','coding').distinct().key_by()
     ht = ht.naive_coalesce(n_partitions)
@@ -98,6 +103,8 @@ def get_remaining_genes(plof_genes, results_prefix, overwrite=False):
     list[str]
         Genes still needing to be run.
     """
+    import hail as hl
+
     if overwrite:
         print(f"Overwrite=True: running all {len(plof_genes)} genes.")
         return plof_genes
@@ -122,3 +129,55 @@ def get_remaining_genes(plof_genes, results_prefix, overwrite=False):
     )
 
     return remaining_genes
+
+
+def dedupe_genebass_vsm(df: pd.DataFrame, gene_symbol_to_ensg: dict,
+                        gene_col: str = "gene", verbose: bool = True) -> pd.DataFrame:
+    """
+    One row per (variant, Genebass gene) for the Genebass x predictor merge.
+
+    The predictor table has one row per (variant, Ensembl gene), so joining it to the Genebass
+    variant list on chrom/pos/ref/alt copies a variant once per overlapping Ensembl gene
+    (read-throughs such as LY75-CD302, the UGT1A and PCDH clusters, clone-named loci). The copies
+    share the Genebass gene and every predictor value; only `ensg` differs.
+
+    Per duplicated (variant, gene), keep in order of preference:
+      1. the copy whose ensg is the gene's own ID (`gene_symbol_to_ensg`);
+      2. else the ensg carrying the most of that gene's variants;
+      3. else the lowest ensg.
+    No variant is dropped.
+    """
+    key = ["chrom", "pos", "ref", "alt"]
+    vsm_cols = [c for c in df.columns if c not in key + [gene_col, "ensg", "locus", "alleles"]]
+    own_id = df[gene_col].map(gene_symbol_to_ensg)
+    own = df.ensg.eq(own_id)
+    n_gene_ensg = (df.drop_duplicates(key + [gene_col, "ensg"])
+                     .groupby([gene_col, "ensg"]).size().rename("_n").reset_index())
+    rank = df[[gene_col, "ensg"]].merge(n_gene_ensg, on=[gene_col, "ensg"], how="left")._n.to_numpy()
+
+    order = (pd.DataFrame({"own": own.to_numpy(), "n": rank, "ensg": df.ensg.to_numpy()}, index=df.index)
+               .sort_values(["own", "n", "ensg"], ascending=[False, False, True], kind="mergesort").index)
+    out = df.loc[order].drop_duplicates(key + [gene_col]).sort_index()
+
+    if verbose:
+        dup = df[df.duplicated(key + [gene_col], keep=False)]
+        dup_keys = dup.drop_duplicates(key + [gene_col])
+        by_own = out.merge(dup_keys[key + [gene_col]], on=key + [gene_col]).pipe(
+            lambda x: x.ensg.eq(x[gene_col].map(gene_symbol_to_ensg)).sum())
+        print(f"genebass dedup: rows {len(df)} -> {len(out)} (-{len(df) - len(out)}); "
+              f"{len(dup_keys)} duplicated (variant, gene) in {dup[gene_col].nunique()} genes, "
+              f"{by_own} resolved by own ID, {len(dup_keys) - by_own} by dominant ensg")
+    # nothing but ensg may differ between the copies, and nothing may be lost
+    assert len(out) == len(df.drop_duplicates(key + [gene_col]))
+    assert len(df.drop_duplicates(key + [gene_col] + vsm_cols)) == len(out), \
+        "copies of a (variant, gene) differ in more than ensg"
+    return out
+
+
+def load_gene_symbol_to_ensg() -> dict:
+    """Gene symbol -> Ensembl ID: the Genebass VEP map (process_data/build_references.py --gene-ids),
+    with MISSING_GENE_IDS for the symbols it lacks."""
+    from utils.resources import MISSING_GENE_IDS, get_processed_path
+
+    ids = pd.read_csv(get_processed_path("gene_ids"), sep="\t")
+    return {**MISSING_GENE_IDS, **dict(zip(ids.gene_symbol, ids.gene_id))}

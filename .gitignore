@@ -5,3 +5,6 @@ data/
 archive/
 pixi.lock
 .DS_Store
+cli/
+CLAUDE.md
+HANDOVER.md

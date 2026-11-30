@@ -2,6 +2,8 @@ import hail as hl
 import pandas as pd
 from gnomad.resources.grch38.reference_data import clinvar
 
+from utils.resources import CLINVAR_VERSION, get_processed_path, get_scallion_gene_list_path
+
 
 # ============================================================================
 # Shared constants
@@ -41,15 +43,11 @@ DELETERIOUS = hl.literal({"Pathogenic", "Likely_pathogenic"})
 
 WEIGHTS = {"Pathogenic": 1.0, "Likely_pathogenic": 0.9, "Benign": 0.0, "Likely_benign": 0.1}
 
-DEFAULT_SC_GENES_ALL_PATH = (
-    "gs://aou_amc/scallion/dev/pLoF_genebass_significant_nosparse_single.txt"
-)
-DEFAULT_SC_GENES_MULTI_PATH = (
-    "gs://aou_amc/scallion/dev/pLoF_genebass_significant_nosparse_multi.txt"
-)
-DEFAULT_OUTPUT_PATH = "gs://aou_amc/data/utils/clinvar/clinvar_all.ht"
-DEFAULT_HIGH_ENRICHMENT_OUTPUT = "gs://aou_amc/data/utils/clinvar/high_enrichment.tsv"
-DEFAULT_LOW_ENRICHMENT_OUTPUT = "gs://aou_amc/data/utils/clinvar/low_enrichment.tsv"
+DEFAULT_SC_GENES_ALL_PATH = get_scallion_gene_list_path("single")
+DEFAULT_SC_GENES_MULTI_PATH = get_scallion_gene_list_path("multi")
+DEFAULT_OUTPUT_PATH = get_processed_path("clinvar_ht")
+DEFAULT_HIGH_ENRICHMENT_OUTPUT = get_processed_path("clinvar_high_enrichment")
+DEFAULT_LOW_ENRICHMENT_OUTPUT = get_processed_path("clinvar_low_enrichment")
 
 MIN_MISSENSE_VARIANTS = 10   # floor on classified missense variants/gene
 N_GENES = 20
@@ -147,7 +145,7 @@ def build_clinvar_ht(
     sc_genes_all = _load_gene_list(sc_genes_all_path)
     sc_genes_set = hl.literal(set(sc_genes_all))
 
-    ht = clinvar.ht()
+    ht = clinvar.versions[CLINVAR_VERSION].ht()
     ht = ht.annotate(
         GENEINFO=ht.info.GENEINFO,
         CLNSIG=ht.info.CLNSIG,
@@ -349,50 +347,8 @@ def select_enriched_genes(
     n_genes=N_GENES,
     z=Z,
 ):
-    """
-    Select genes with high vs. low enrichment of deleterious missense
-    variants from a ClinVar-derived Hail Table, restricted to genes flagged
-    as `in_scallion_genes`.
-
-    Assumes `ht` has already been through the QC steps in `build_clinvar_ht`:
-      - CLNSIG_mapped restricted to {Pathogenic, Likely_pathogenic, Benign, Likely_benign}
-      - CLNREVSTAT_numeric > 3 OR == 2  (review-status / star filter)
-
-    Because those two filters mean every surviving variant is unambiguously
-    classified as deleterious or benign, "enrichment of deleterious missense
-    variants" for a gene reduces to:
-
-        p_hat(gene) = (# deleterious missense variants in gene)
-                      / (# classified missense variants in gene)
-
-    The number of classified missense variants observed per gene is the
-    proxy used for "gene size" (there's no CDS-length field in the schema),
-    but that also means genes with very few missense variants can land at
-    p_hat = 0 or 1 purely by chance. Sorting on raw p_hat would just surface
-    a pile of 1-2 variant genes at both extremes.
-
-    This is handled with a Wilson score interval, which shrinks noisy,
-    low-n estimates toward the middle:
-      - ranking by the interval's LOWER bound, descending, picks genes that
-        are confidently high (needs both a high p_hat AND enough variants
-        to trust it)
-      - ranking by the interval's UPPER bound, ascending, picks genes that
-        are confidently low
-
-    A hard `min_missense_variants` floor is also applied as an extra sanity
-    check on top of the Wilson shrinkage.
-
-    Each gene in the result tables is labeled "single" or "multi" depending
-    on whether it appears in the scallion single-gene list or the scallion
-    multi-gene list (the single-gene list is defined as the set difference:
-    all scallion genes minus multi genes).
-
-    Returns
-    -------
-    (hail.Table, hail.Table)
-        (high_enrichment, low_enrichment), each with columns:
-        gene, n_missense, n_deleterious, p_hat, wilson_lower/wilson_upper.
-    """
+    """High and low deleterious-missense enrichment genes among the scallion genes, ranked by
+    Wilson bounds. Returns (high, low) Hail Tables."""
     # ---- 0. build gene -> single/multi label map ---------------------------
     gene_label_map = _load_scallion_gene_labels(sc_genes_all_path, sc_genes_multi_path)
 

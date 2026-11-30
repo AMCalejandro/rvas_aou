@@ -21,3 +21,10 @@ def path_exists(path: str) -> bool:
     """True if `path` exists, whether local or a gs:// URI."""
     fs, p = fsspec.core.url_to_fs(str(path))
     return fs.exists(p)
+
+
+def open_file(path: str, mode: str = "r"):
+    """Open a local or gs:// file; use as `with open_file(path) as f:`."""
+    if "w" in mode:
+        ensure_parent_dir(path)
+    return fsspec.open(str(path), mode)
