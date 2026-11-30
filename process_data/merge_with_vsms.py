@@ -1,24 +1,24 @@
-import hail as hl
+import argparse
+import json
+
+import pandas as pd
 import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
-import pandas as pd
-import pickle
-import argparse
 
-VSMS_INNER_PATH = 'gs://grohlicek/genetics_gym_vsm_all_content/full_analysis_tables/gene_aggregated/variant_scores_all_outer_ensg_stats_eval.parquet'
+from utils.io import path_exists
+from utils.processing import dedupe_genebass_vsm, load_gene_symbol_to_ensg
+from utils.resources import (
+    GENEBASS_VARIANT_MT,
+    REQUESTER_PAYS_PROJECT,
+    TMP_BUCKET,
+    VSM_COLS,
+    VSM_PARQUET,
+    get_processed_path,
+)
 
-SCALLION_COLS = [
-    'chrom', 'pos', 'ref', 'alt', 'mean_AC', 'gene_symbol',
-    'scallion_llr', 'scallion_prob_lof_signed', 'scallion_prob_mixture'
-]
-
-VSMS_COLS = [
-    'chrom', 'pos', 'ref', 'alt', 'ensg',
-    'AM', 'mcap', 'esm1b', 'gmvp', 'phylop', 'sift', 'cadd',
-    'cpt', 'gpn_msa', 'ESM_1v', 'EVE', 'popEVE', 'PAI3D',
-    'MisFit_D', 'MisFit_S', 'mpc', 'polyphen'
-]
+KEY = ["chrom", "pos", "ref", "alt"]
+VSMS_COLS = KEY + ["ensg"] + VSM_COLS
 
 CLINVAR_COLS = [
     'chrom', 'pos', 'ref', 'alt', 'rsid',
@@ -28,394 +28,260 @@ CLINVAR_COLS = [
     'CLNREVSTAT_flat', 'CLNREVSTAT_numeric',
 ]
 
-DEFAULT_CLINVAR_VSM_OUTPUT_PATH = 'gs://aou_amc/scallion/benchmark/data/clinvar_w_vsm.tsv.gz'
-DEFAULT_CLINVAR_PRIORS_OUTPUT_CSV = 'gs://aou_amc/data/utils/clinvar/clinvar_priors.csv'
-
-DEFAULT_GENEBASS_VARS_PATH = 'gs://aou_amc/scallion/benchmark/data/genebass_allvars.tsv'
-DEFAULT_GENEBASS_VSM_OUTPUT_PATH = 'gs://aou_amc/scallion/benchmark/data/genebass_w_vsm.tsv.gz'
-
+# scallion_vsm and vsm_all: paths of the earlier runs
+SCALLION_COLS = [
+    'chrom', 'pos', 'ref', 'alt', 'mean_AC', 'gene_symbol',
+    'scallion_llr', 'scallion_prob_lof_signed', 'scallion_prob_mixture'
+]
+SCALLION_PRIOR_COLS = [
+    'traits_used', 'lr_spread', 'hq', 'hq_strict',
+    'scallion_mean_clinvar', 'scallion_prob_lof_like_clinvar', 'scallion_var_clinvar',
+    'scallion_kl_to_prior_clinvar', 'scallion_at_prior_clinvar',
+    'scallion_mean_eb', 'scallion_prob_lof_like_eb', 'scallion_var_eb',
+    'scallion_kl_to_prior_eb', 'scallion_at_prior_eb',
+]
 DEFAULT_VSM_ALL_OUTPUT_PATH = 'gs://aou_amc/scallion/data/predictions/all_missense.parquet'
 
-missing_ids = {
-    'AC022414.1': 'ENSG00000284762',
-    'AC069368.1': 'ENSG00000249240',
-    'AC073896.1': 'ENSG00000144785',
-    'AL136295.3': 'ENSG00000259371',
-    'ANGPTL2': 'ENSG00000136859',
-    'ANGPTL3': 'ENSG00000132855',
-    'APBB3': 'ENSG00000113108',
-    'APOA1': 'ENSG00000118137',
-    'APOA5': 'ENSG00000110243',
-    'ATP5MGL': 'ENSG00000249222', 
-    'CAPZA3': 'ENSG00000177938',
-    'CCDC157': 'ENSG00000187860', 
-    'CCNA2': 'ENSG00000145386',
-    'CHST9': 'ENSG00000154080', 
-    'CHTF18': 'ENSG00000127586',
-    'CLIC3': 'ENSG00000169583', 
-    'CTRL': 'ENSG00000141086', 
-    'DND1': 'ENSG00000256453',
-    'E2F4': 'ENSG00000205250',
-    'EIF6': 'ENSG00000242372', 
-    'GP1BA': 'ENSG00000185245', 
-    'GPR151': 'ENSG00000173250', 
-    'GPT': 'ENSG00000167701',
-    'HBA1': 'ENSG00000206172', 
-    'HSF4': 'ENSG00000102878', 
-    'IFRD2': 'ENSG00000214706',
-    'INHBE': 'ENSG00000139269',
-    'KLF1': 'ENSG00000105610', 
-    'KLK11': 'ENSG00000167757',
-    'LRRC18': 'ENSG00000165383',
-    'NDUFAF3': 'ENSG00000178057.',
-    'NEURL2': 'ENSG00000124257',
-    'NIT1': 'ENSG00000158793',
-    'PPP1R3D': 'ENSG00000132825',
-    'PSMB11': 'ENSG00000222028',
-    'RBM12': 'ENSG00000244462',
-    'SPHK1': 'ENSG00000176170',
-    'STK16': 'ENSG00000115661',
-    'THAP11': 'ENSG00000168286',
-    'TMEM102': 'ENSG00000181284',
-    'TNFSF13': 'ENSG00000161955',
-    'UGT1A1': 'ENSG00000241635',
-    'UGT1A4': 'ENSG00000244474',
-    'UGT1A5': 'ENSG00000288705',
-    'UGT1A7': 'ENSG00000244122',
-    'UGT1A9': 'ENSG00000241119',
-    'WDR6': 'ENSG00000178252'
-}
 
+def init_hail(merge_type):
+    import hail as hl
 
-
-def parse_args():
-    parser = argparse.ArgumentParser(description="Build scallion paths from a legacy run ID")
-    parser.add_argument(
-        '--scallion_prefix',
-        type=str,
-        default=None,
-        help="Legacy identifier used to locate the scallion results directory (e.g. 'run_2024_v1'). "
-             "Required when --merge_type is 'vsm_scallion'; unused for 'clinvar_vsm'."
-    )
-    parser.add_argument(
-        '--merge_type',
-        type=str,
-        required=True,
-        choices=['scallion_vsm', 'clinvar_vsm', 'genebass_vsm', 'vsm_all'],
-        help="Type of merge operation to perform: 'vsm_scallion', 'clinvar_vsm', 'genebass_vsm', "
-             "or 'vsm_all' (no filter/join — projects VSMS_COLS from every row of VSMS_INNER_PATH "
-             "into a single parquet file)."
-    )
-    parser.add_argument(
-        '--overwrite',
-        action='store_true',
-        help="If set, re-run and overwrite outputs even if they already exist."
-    )
-    parser.add_argument(
-        '--spearman_vsm_scallion',
-        action='store_true',
-        help="If set (within merge_type='vsm_scallion'), run the VSM-vs-scallion "
-             "statistical comparison and save the summary table and figure."
-    )
-    parser.add_argument(
-        '--clinvar_vsm_output_path',
-        type=str,
-        default=DEFAULT_CLINVAR_VSM_OUTPUT_PATH,
-        help="(merge_type='clinvar_vsm') Where to write the ClinVar+VSM merged TSV."
-    )
-    parser.add_argument(
-        '--generate_clinvar_priors',
-        action='store_true',
-        help="(merge_type='clinvar_vsm') Also run clinvar_enrichment's "
-             "report step (pathogenic priors per functional category) on the ClinVar HT."
-    )
-    parser.add_argument(
-        '--clinvar_priors_output_csv',
-        type=str,
-        default=DEFAULT_CLINVAR_PRIORS_OUTPUT_CSV,
-        help="(--generate_clinvar_priors) Where to write the per-category priors CSV."
-    )
-    parser.add_argument(
-        '--missense_enrichment',
-        action='store_true',
-        help="(merge_type='clinvar_vsm') Also run clinvar_enrichment's "
-             "select step (high/low deleterious-missense-enrichment genes) on the ClinVar HT."
-    )
-    parser.add_argument(
-        '--vsm_all_output_path',
-        type=str,
-        default=DEFAULT_VSM_ALL_OUTPUT_PATH,
-        help="(merge_type='vsm_all') Where to write the VSMS_COLS-only parquet file."
-    )
-    return parser.parse_args()
-
-
-def main(args):
-    
-    scallion_prefix = args.scallion_prefix
-    merge_type = args.merge_type
-    
     hl.init(
         app_name=f'Merge data {merge_type}',
         idempotent=True,
-        tmp_dir='gs://aou_tmp',
+        tmp_dir=TMP_BUCKET,
         default_reference="GRCh38",
-        gcs_requester_pays_configuration="aou-neale-gwas",
-        log="/run_scallion.log",
+        gcs_requester_pays_configuration=REQUESTER_PAYS_PROJECT,
+    )
+    return hl
+
+
+def read_vsms(variants: pd.DataFrame) -> pd.DataFrame:
+    """Predictor rows at the chromosomes, positions and alleles of `variants` (a superset of its
+    variants; the exact match is the merge on chrom/pos/ref/alt that follows)."""
+    dataset = ds.dataset(VSM_PARQUET, format="parquet")
+    filter_expr = (
+        ds.field('chrom').isin(variants['chrom'].unique().tolist()) &
+        ds.field('pos').isin(variants['pos'].unique().tolist()) &
+        ds.field('ref').isin(variants['ref'].unique().tolist()) &
+        ds.field('alt').isin(variants['alt'].unique().tolist())
+    )
+    return dataset.to_table(columns=VSMS_COLS, filter=filter_expr).to_pandas()
+
+
+##################### GENEBASS #####################
+def export_genebass_variants(overwrite: bool = False):
+    """Variant and gene of every row of the Genebass single-variant results."""
+    out = get_processed_path("genebass_variants")
+    hl = init_hail("genebass_vsm")
+    if hl.hadoop_exists(out) and not overwrite:
+        print(f"[i] {out} exists; use --overwrite to export again.")
+        return
+    ht = hl.read_matrix_table(GENEBASS_VARIANT_MT).rows().select('gene')
+    ht = ht.annotate(
+        chrom=ht.locus.contig,
+        pos=ht.locus.position,
+        ref=ht.alleles[0],
+        alt=ht.alleles[1],
+    )
+    ht.export(out)
+    print(f"-> {out}")
+
+
+def merge_genebass_vsm(overwrite: bool = False):
+    out = get_processed_path("genebass_vsm")
+    if path_exists(out) and not overwrite:
+        print(f"[i] {out} exists; use --overwrite to merge again.")
+        return
+    genebass = pd.read_csv(get_processed_path("genebass_variants"), sep='\t', compression='gzip')
+    scores = read_vsms(genebass)
+    merged = genebass.merge(scores, on=KEY, how='inner')
+    # The predictor table is per (variant, ensg): collapse back to one row per (variant, gene).
+    merged = dedupe_genebass_vsm(merged, load_gene_symbol_to_ensg())
+    merged.to_csv(out, sep='\t', index=False)
+    print(f"-> {out}  {len(merged):,} rows, {merged.gene.nunique():,} genes")
+
+
+##################### CLINVAR #####################
+def export_clinvar_variants(args):
+    """ClinVar table (Hail) and the export of the columns used in the merge."""
+    from utils.clinvar_enrichment import (
+        DEFAULT_HIGH_ENRICHMENT_OUTPUT,
+        DEFAULT_LOW_ENRICHMENT_OUTPUT,
+        DEFAULT_SC_GENES_ALL_PATH,
+        DEFAULT_SC_GENES_MULTI_PATH,
+        MIN_MISSENSE_VARIANTS,
+        N_GENES,
+        Z,
+        build_clinvar_ht,
+        report_clinvar_priors,
+        select_enriched_genes,
     )
 
-    if merge_type == 'scallion_vsm':
-        if not scallion_prefix:
-            raise ValueError("--scallion_prefix is required when --merge_type is 'vsm_scallion'")
+    hl = init_hail("clinvar_vsm")
+    clinvar_ht_path = get_processed_path("clinvar_ht")
+    out = get_processed_path("clinvar_variants")
 
-        print(f"merge_type '{merge_type}' ")
-        ensg_genesymbol_map     = "gs://aou_amc/scallion/utils/genesymbol_to_ensg.pkl"
-        scallion_path           = f'gs://aou_amc/scallion/results_final/{scallion_prefix}/scallion_concatenated_qc.tsv'
-        data_processed_tmp_path = f'gs://aou_amc/scallion/training/input_data/scallion_w_vsm_{scallion_prefix}_tmp.tsv.gz'
-        data_processed_path     = f'gs://aou_amc/scallion/training/input_data/scallion_w_vsm_{scallion_prefix}.tsv.gz'
-        vsms_inner              = VSMS_INNER_PATH
+    if not hl.hadoop_exists(clinvar_ht_path) or args.overwrite:
+        ht = build_clinvar_ht(
+            sc_genes_all_path=DEFAULT_SC_GENES_ALL_PATH,
+            output_path=clinvar_ht_path,
+            overwrite=args.overwrite,
+        )
+    else:
+        ht = hl.read_table(clinvar_ht_path)
 
-        print(f"scallion_path: {scallion_path}")
-        print(f"data_processed_path: {data_processed_path}")
+    if not hl.hadoop_exists(out) or args.overwrite:
+        variant_ht = ht.annotate(
+            chrom=ht.locus.contig,
+            pos=ht.locus.position,
+            ref=ht.alleles[0],
+            alt=ht.alleles[1],
+        )
+        variant_ht.key_by().select(*CLINVAR_COLS).export(out)
+        print(f"-> {out}")
+    else:
+        print(f"[i] {out} exists; use --overwrite to export again.")
 
-        need_merge = not hl.hadoop_exists(data_processed_path) or args.overwrite
-        
-        if need_merge:
-            if not hl.hadoop_exists(ensg_genesymbol_map):
-                path_genebass_vep = 'gs://ukbb-exome-public/500k/results/vep.ht/'
-                ht = hl.read_table(path_genebass_vep)
-                ht = ht.explode(ht.vep.transcript_consequences)
-
-                ht_pairs = ht.select(
-                    gene_symbol=ht.vep.transcript_consequences.gene_symbol,
-                    gene_id=ht.vep.transcript_consequences.gene_id
-                )
-                ht_pairs = ht_pairs.distinct()
-                pairs = ht_pairs.select(ht_pairs.gene_symbol, ht_pairs.gene_id).collect()
-
-                gene_symbol_to_ensg = {row.gene_symbol: row.gene_id for row in pairs}
-
-                with hl.hadoop_open('gs://aou_amc/scallion/utils/genesymbol_to_ensg.pkl', 'wb') as f:
-                    pickle.dump(gene_symbol_to_ensg, f)
-
-            if not hl.hadoop_exists(data_processed_tmp_path) or args.overwrite:
-                with hl.hadoop_open(ensg_genesymbol_map, 'rb') as f:
-                    gene_symbol_to_ensg = pickle.load(f)
-
-                scallion = pd.read_csv(scallion_path, sep = '\t')
-                pattern = r'(?P<chrom>chr\w+):(?P<pos>\d+)_(?P<ref>[ACGT]+)/(?P<alt>[ACGT]+)'
-                scallion[['chrom', 'pos', 'ref', 'alt']] = scallion['markerID'].str.extract(pattern)
-                scallion['pos'] = scallion['pos'].astype(int)
-                scallion = scallion[SCALLION_COLS]
-
-                gene_symbol_idx = scallion.columns.get_loc('gene_symbol')
-                ensembl_ids = scallion['gene_symbol'].map(gene_symbol_to_ensg)
-                scallion.insert(gene_symbol_idx + 1, 'ensembl_id', ensembl_ids)
-                mask = scallion['ensembl_id'].isna()
-                scallion.loc[mask, 'ensembl_id'] = scallion.loc[mask, 'gene_symbol'].map(missing_ids)
-
-                scallion.to_csv(data_processed_tmp_path, sep = '\t', index=False)
-            else:
-                scallion = pd.read_csv(data_processed_tmp_path, sep = '\t')
-
-            dataset = ds.dataset(vsms_inner, format="parquet")
-
-            chroms = scallion['chrom'].unique().tolist()
-            positions = scallion['pos'].unique().tolist()
-            refs = scallion['ref'].unique().tolist()
-            alts = scallion['alt'].unique().tolist()
-
-            filter_expr = (
-                ds.field('chrom').isin(chroms) &
-                ds.field('pos').isin(positions) &
-                ds.field('ref').isin(refs) &
-                ds.field('alt').isin(alts)
-            )
-
-            filtered_table = dataset.to_table(columns=VSMS_COLS, filter=filter_expr)
-            scores = filtered_table.to_pandas()
-
-            merged = scallion.merge(scores, on=['chrom', 'pos', 'ref', 'alt'], how='inner')
-            merged.to_csv(data_processed_path, sep='\t', index=False)
-
-        elif args.spearman_vsm_scallion:
-            print(f"{data_processed_path} already exists; loading it for the correlation analysis.")
-            merged = pd.read_csv(data_processed_path, sep='\t')
-            from correlation import compare_scores_by_scallion_group # Intended - Pass module via --pyfiles
-
-            results_path = f'gs://aou_amc/scallion/results/{scallion_prefix}/vsms_vs_scallion/spearman_vsm_scallion.tsv'
-            figure_path  = f'gs://aou_amc/scallion/results/{scallion_prefix}/vsms_vs_scallion/spearman_vsm_scallion.png'
-
-            compare_scores_by_scallion_group(
-                merged,
-                prob_col='scallion_prob_mixture',
-                results_path=results_path,
-                figure_path=figure_path,
-            )
-
-    elif merge_type == 'clinvar_vsm':
-        from clinvar_enrichment import ( # Intended - Pass module via --pyfiles
-            build_clinvar_ht,
-            report_clinvar_priors,
-            select_enriched_genes,
-            DEFAULT_SC_GENES_ALL_PATH,
-            DEFAULT_SC_GENES_MULTI_PATH,
-            DEFAULT_OUTPUT_PATH as DEFAULT_CLINVAR_HT_PATH,
-            DEFAULT_HIGH_ENRICHMENT_OUTPUT,
-            DEFAULT_LOW_ENRICHMENT_OUTPUT,
-            MIN_MISSENSE_VARIANTS,
-            N_GENES,
-            Z,
+    if args.generate_clinvar_priors:
+        print("Generating ClinVar pathogenic priors per functional category...")
+        report_clinvar_priors(
+            input_path=clinvar_ht_path,
+            output_csv=get_processed_path("clinvar_priors"),
         )
 
-        print(f"merge_type '{merge_type}' ")
-        clinvar_ht_path      = DEFAULT_CLINVAR_HT_PATH
-        data_processed_path  = args.clinvar_vsm_output_path
-        vsms_inner           = VSMS_INNER_PATH
+    if args.missense_enrichment:
+        print("Selecting high/low deleterious-missense-enrichment genes...")
+        high_enrichment, low_enrichment = select_enriched_genes(
+            ht,
+            sc_genes_all_path=DEFAULT_SC_GENES_ALL_PATH,
+            sc_genes_multi_path=DEFAULT_SC_GENES_MULTI_PATH,
+            min_missense_variants=MIN_MISSENSE_VARIANTS,
+            n_genes=N_GENES,
+            z=Z,
+        )
+        high_enrichment.export(DEFAULT_HIGH_ENRICHMENT_OUTPUT)
+        low_enrichment.export(DEFAULT_LOW_ENRICHMENT_OUTPUT)
+        print(f"-> {DEFAULT_HIGH_ENRICHMENT_OUTPUT}\n-> {DEFAULT_LOW_ENRICHMENT_OUTPUT}")
 
-        print(f"clinvar_ht_path: {clinvar_ht_path}")
-        print(f"data_processed_path: {data_processed_path}")
 
-        need_merge = not hl.hadoop_exists(data_processed_path) or args.overwrite
-        need_ht = need_merge or args.generate_clinvar_priors or args.missense_enrichment
+def merge_clinvar_vsm(overwrite: bool = False):
+    out = get_processed_path("clinvar_vsm")
+    if path_exists(out) and not overwrite:
+        print(f"[i] {out} exists; use --overwrite to merge again.")
+        return
+    clinvar = pd.read_csv(get_processed_path("clinvar_variants"), sep='\t', compression='gzip',
+                          low_memory=False)
+    # arrays are exported as JSON: back to lists, as in the table collected from Hail
+    clinvar['gene_names_array'] = clinvar['gene_names_array'].map(json.loads, na_action='ignore')
+    scores = read_vsms(clinvar)
+    merged = clinvar.merge(scores, on=KEY, how='inner')
+    merged.to_csv(out, sep='\t', index=False)
+    print(f"-> {out}  {len(merged):,} rows")
 
-        ht = None
-        if need_ht:
-            if not hl.hadoop_exists(clinvar_ht_path) or args.overwrite:
-                ht = build_clinvar_ht(
-                    sc_genes_all_path=DEFAULT_SC_GENES_ALL_PATH,
-                    output_path=clinvar_ht_path,
-                    overwrite=args.overwrite,
-                )
-            else:
-                ht = hl.read_table(clinvar_ht_path)
 
-        if need_merge:
-            variant_ht = ht.annotate(
-                chrom=ht.locus.contig,
-                pos=ht.locus.position,
-                ref=ht.alleles[0],
-                alt=ht.alleles[1],
-            )
-            clinvar = variant_ht.select(*CLINVAR_COLS).to_pandas()
+##################### EARLIER RUNS (until scallionML is ported) #####################
+def merge_scallion_vsm(args):
+    scallion_prefix = args.scallion_prefix
+    if not scallion_prefix:
+        raise ValueError("--scallion-prefix is required when --merge-type is 'scallion_vsm'")
+    hl = init_hail("scallion_vsm")
 
-            dataset = ds.dataset(vsms_inner, format="parquet")
+    scallion_path           = f'gs://aou_amc/scallion/results_final/{scallion_prefix}/scallion_concatenated_qc.tsv'
+    data_processed_tmp_path = f'gs://aou_amc/scallion/training/input_data/scallion_w_vsm_{scallion_prefix}_tmp.tsv.gz'
+    data_processed_path     = f'gs://aou_amc/scallion/training/input_data/scallion_w_vsm_{scallion_prefix}.tsv.gz'
+    print(f"scallion_path: {scallion_path}")
+    print(f"data_processed_path: {data_processed_path}")
 
-            chroms = clinvar['chrom'].unique().tolist()
-            positions = clinvar['pos'].unique().tolist()
-            refs = clinvar['ref'].unique().tolist()
-            alts = clinvar['alt'].unique().tolist()
+    if not hl.hadoop_exists(data_processed_path) or args.overwrite:
+        if not hl.hadoop_exists(data_processed_tmp_path) or args.overwrite:
+            scallion = pd.read_csv(scallion_path, sep='\t')
+            pattern = r'(?P<chrom>chr\w+):(?P<pos>\d+)_(?P<ref>[ACGT]+)/(?P<alt>[ACGT]+)'
+            scallion[KEY] = scallion['markerID'].str.extract(pattern)
+            scallion['pos'] = scallion['pos'].astype(int)
+            scallion = scallion[[c for c in SCALLION_COLS + SCALLION_PRIOR_COLS if c in scallion.columns]]
 
-            filter_expr = (
-                ds.field('chrom').isin(chroms) &
-                ds.field('pos').isin(positions) &
-                ds.field('ref').isin(refs) &
-                ds.field('alt').isin(alts)
-            )
-
-            filtered_table = dataset.to_table(columns=VSMS_COLS, filter=filter_expr)
-            scores = filtered_table.to_pandas()
-
-            merged = clinvar.merge(scores, on=['chrom', 'pos', 'ref', 'alt'], how='inner')
-            merged.to_csv(data_processed_path, sep='\t', index=False)
+            gene_symbol_idx = scallion.columns.get_loc('gene_symbol')
+            ensembl_ids = scallion['gene_symbol'].map(load_gene_symbol_to_ensg())
+            scallion.insert(gene_symbol_idx + 1, 'ensembl_id', ensembl_ids)
+            scallion.to_csv(data_processed_tmp_path, sep='\t', index=False)
         else:
-            print(f"{data_processed_path} already exists; nothing to do.")
+            scallion = pd.read_csv(data_processed_tmp_path, sep='\t')
 
-        if args.generate_clinvar_priors:
-            print("Generating ClinVar pathogenic priors per functional category...")
-            report_clinvar_priors(
-                input_path=clinvar_ht_path,
-                output_csv=args.clinvar_priors_output_csv,
-            )
+        scores = read_vsms(scallion)
+        merged = scallion.merge(scores, on=KEY, how='inner')
+        merged.to_csv(data_processed_path, sep='\t', index=False)
 
-        if args.missense_enrichment:
-            print("Selecting high/low deleterious-missense-enrichment genes...")
-            high_enrichment, low_enrichment = select_enriched_genes(
-                ht,
-                sc_genes_all_path=DEFAULT_SC_GENES_ALL_PATH,
-                sc_genes_multi_path=DEFAULT_SC_GENES_MULTI_PATH,
-                min_missense_variants=MIN_MISSENSE_VARIANTS,
-                n_genes=N_GENES,
-                z=Z,
-            )
-            high_enrichment.export(DEFAULT_HIGH_ENRICHMENT_OUTPUT)
-            low_enrichment.export(DEFAULT_LOW_ENRICHMENT_OUTPUT)
-            print(f"Wrote high-enrichment genes to {DEFAULT_HIGH_ENRICHMENT_OUTPUT}")
-            print(f"Wrote low-enrichment genes to {DEFAULT_LOW_ENRICHMENT_OUTPUT}")
+    elif args.spearman_vsm_scallion:
+        print(f"{data_processed_path} already exists; loading it for the correlation analysis.")
+        merged = pd.read_csv(data_processed_path, sep='\t')
+        from utils.correlation import compare_scores_by_scallion_group
 
-    elif merge_type == 'genebass_vsm':
-        print(f"merge_type '{merge_type}' ")
-        genebass_vars_path  = DEFAULT_GENEBASS_VARS_PATH
-        data_processed_path = DEFAULT_GENEBASS_VSM_OUTPUT_PATH
-        vsms_inner          = VSMS_INNER_PATH
+        compare_scores_by_scallion_group(
+            merged,
+            prob_col='scallion_prob_mixture',
+            results_path=f'gs://aou_amc/scallion/results/{scallion_prefix}/vsms_vs_scallion/spearman_vsm_scallion.tsv',
+            figure_path=f'gs://aou_amc/scallion/results/{scallion_prefix}/vsms_vs_scallion/spearman_vsm_scallion.png',
+        )
 
-        print(f"genebass_vars_path: {genebass_vars_path}")
-        print(f"data_processed_path: {data_processed_path}")
 
-        need_merge = not hl.hadoop_exists(data_processed_path) or args.overwrite
+def write_vsm_all(args):
+    output_path = args.vsm_all_output_path
+    if path_exists(output_path) and not args.overwrite:
+        print(f"[i] {output_path} exists; use --overwrite to write again.")
+        return
+    dataset = ds.dataset(VSM_PARQUET, format="parquet")
+    writer = None
+    total_rows = 0
+    for batch in dataset.to_batches(columns=VSMS_COLS):
+        table = pa.Table.from_batches([batch])
+        if writer is None:
+            writer = pq.ParquetWriter(output_path, table.schema)
+        writer.write_table(table)
+        total_rows += table.num_rows
+        print(f"  {total_rows} rows written so far", flush=True)
+    writer.close()
+    print(f"Wrote {total_rows} rows -> {output_path}")
 
-        if need_merge:
-            if not hl.hadoop_exists(genebass_vars_path) or args.overwrite:
-                var_mt = hl.read_matrix_table('gs://ukbb-exome-public/500k/results/variant_results.mt')
-                ht = var_mt.rows().select('gene')
-                ht = ht.annotate(
-                    chrom=ht.locus.contig,
-                    pos=ht.locus.position,
-                    ref=ht.alleles[0],
-                    alt=ht.alleles[1],
-                )
-                ht.export(genebass_vars_path)
 
-            genebass = pd.read_csv(genebass_vars_path, sep='\t')
-
-            dataset = ds.dataset(vsms_inner, format="parquet")
-
-            chroms = genebass['chrom'].unique().tolist()
-            positions = genebass['pos'].unique().tolist()
-            refs = genebass['ref'].unique().tolist()
-            alts = genebass['alt'].unique().tolist()
-
-            filter_expr = (
-                ds.field('chrom').isin(chroms) &
-                ds.field('pos').isin(positions) &
-                ds.field('ref').isin(refs) &
-                ds.field('alt').isin(alts)
-            )
-
-            filtered_table = dataset.to_table(columns=VSMS_COLS, filter=filter_expr)
-            scores = filtered_table.to_pandas()
-
-            merged = genebass.merge(scores, on=['chrom', 'pos', 'ref', 'alt'], how='inner')
-            merged.to_csv(data_processed_path, sep='\t', index=False)
-        else:
-            print(f"{data_processed_path} already exists; nothing to do.")
-
-    elif merge_type == 'vsm_all':
-        print(f"merge_type '{merge_type}' ")
-        output_path = args.vsm_all_output_path
-        vsms_inner  = VSMS_INNER_PATH
-
-        print(f"vsm_all_output_path: {output_path}")
-
-        need_write = not hl.hadoop_exists(output_path) or args.overwrite
-
-        if need_write:
-            dataset = ds.dataset(vsms_inner, format="parquet")
-            writer = None
-            total_rows = 0
-            for batch in dataset.to_batches(columns=VSMS_COLS):
-                table = pa.Table.from_batches([batch])
-                if writer is None:
-                    writer = pq.ParquetWriter(output_path, table.schema)
-                writer.write_table(table)
-                total_rows += table.num_rows
-                print(f"  {total_rows} rows written so far", flush=True)
-            writer.close()
-            print(f"Wrote {total_rows} rows -> {output_path}")
-        else:
-            print(f"{output_path} already exists; nothing to do.")
+def main(args):
+    print(f"merge_type '{args.merge_type}'")
+    if args.merge_type == 'genebass_vsm':
+        if args.export_variants:
+            export_genebass_variants(args.overwrite)
+        if not args.skip_merge:
+            merge_genebass_vsm(args.overwrite)
+    elif args.merge_type == 'clinvar_vsm':
+        if args.export_variants or args.generate_clinvar_priors or args.missense_enrichment:
+            export_clinvar_variants(args)
+        if not args.skip_merge:
+            merge_clinvar_vsm(args.overwrite)
+    elif args.merge_type == 'scallion_vsm':
+        merge_scallion_vsm(args)
+    elif args.merge_type == 'vsm_all':
+        write_vsm_all(args)
 
 
 if __name__ == '__main__':
-    args = parse_args()
+    parser = argparse.ArgumentParser(description="Merge variant tables with the variant effect predictors")
+    parser.add_argument('--merge-type', type=str, required=True,
+                        choices=['genebass_vsm', 'clinvar_vsm', 'scallion_vsm', 'vsm_all'])
+    parser.add_argument('--overwrite', action='store_true',
+                        help="Write the outputs again even if they exist.")
+    parser.add_argument('--export-variants', action='store_true',
+                        help="Export the variant list first (Hail): Genebass variants, or the ClinVar table.")
+    parser.add_argument('--skip-merge', action='store_true',
+                        help="Stop after --export-variants.")
+    parser.add_argument('--generate-clinvar-priors', action='store_true',
+                        help="(clinvar_vsm) Also write the pathogenic prior per functional category.")
+    parser.add_argument('--missense-enrichment', action='store_true',
+                        help="(clinvar_vsm) Also select the genes with high and low enrichment of "
+                             "deleterious missense variants.")
+    parser.add_argument('--scallion-prefix', type=str, default=None,
+                        help="(scallion_vsm) Name of the earlier scoring run.")
+    parser.add_argument('--spearman-vsm-scallion', action='store_true',
+                        help="(scallion_vsm) Run the predictor-vs-score comparison on an existing merge.")
+    parser.add_argument('--vsm-all-output-path', type=str, default=DEFAULT_VSM_ALL_OUTPUT_PATH,
+                        help="(vsm_all) Where to write the predictor columns of every variant.")
+    args = parser.parse_args()
     main(args)
