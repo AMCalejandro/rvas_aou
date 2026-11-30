@@ -31,3 +31,18 @@ gcsfs = ">=2023.1.0"
 
 # Parquet I/O
 pyarrow = ">=14.0.0"
+
+# Hail steps (Query on Batch, Hail Batch): `pixi run -e hail python -m ...`
+# A separate environment: hail 0.2.134 pins scipy and protobuf below the versions of the default one.
+[feature.hail.dependencies]
+python = ">=3.11,<3.12"
+openjdk = "11.*"
+
+[feature.hail.pypi-dependencies]
+hail = "==0.2.134"
+gnomad = "==0.8.2"
+gcsfs = ">=2023.1.0"
+pyarrow = ">=14.0.0,<26"       # 26 needs numpy 2, hail needs numpy 1
+
+[environments]
+hail = { features = ["hail"], no-default-feature = true }
