@@ -1,10 +1,11 @@
 import os
 
 ##################### ROOT PATHS #####################
-ROOT = os.environ.get("RVAS_MANUSCRIPT_ROOT", "gs://aou_amc/scallion_publication/").rstrip("/")
+ROOT = os.environ.get("RVAS_AOU_ROOT", "gs://aou_amc/scallion_publication/").rstrip("/")
 EXTERNAL_ROOT = f"{ROOT}/external"            # raw third-party files
 PROCESSED_ROOT = f"{ROOT}/processed"          # written by process_data/
-SCALLION_ROOT = f"{ROOT}/scallion"                # scallionML and weighted burden get their own folder
+SCALLION_ROOT = f"{ROOT}/scallion"
+SCALLIONML_ROOT = f"{ROOT}/scallionML"
 TMP_BUCKET = "gs://aou_tmp"
 LOCAL_CACHE = "data"                      # git-ignored; copies of the many small per-gene run files
 
@@ -155,3 +156,66 @@ def get_scallion_null_path(name: str):
 def get_scallion_results_path(result_type: str, name: str):
     assert result_type in ["figures", "tables"], "Name has to be from ['figures', 'tables']"
     return f"{SCALLION_ROOT}/results/{result_type}/{name}"
+
+
+##################### SCALLIONML PARAMETERS #####################
+# The 16 predictors scallionML uses, oriented so that higher = more deleterious. PAI3D is not used.
+SCALLIONML_FEATURES = ["AM", "mcap", "esm1b", "gmvp", "phylop", "sift", "cadd", "cpt", "gpn_msa",
+                       "ESM_1v", "EVE", "popEVE", "MisFit_D", "MisFit_S", "mpc", "polyphen"]
+CLINVAR_TRAINED = ["gmvp", "mcap", "mpc", "polyphen"]       # trained on ClinVar- or HGMD-type labels
+MEAN5_SEEDS = (0, 1, 2, 3, 4)                     # scallionML = mean of five fits with these random_state
+# The settings of each tuned model are chosen by train.py --search (5-fold CV on the development genes, the
+# setting with the highest within-gene correlation) and read from get_scallionml_cv_path("search_best_params").
+SELECTION_METRIC = "rho_hq_within"               # Spearman after subtraction of gene means, informative variants
+SPLIT_SEED, TEST_FRAC = 20261028, 0.2            # gene split: 80/20, stratified by single/multi-trait
+N_FOLDS = 5                                      # gene-grouped cross-validation
+
+
+##################### SCALLIONML PATHS #####################
+def get_scallionml_input_path(name: str):
+    files = {
+        "gene_split": "gene_split.tsv",                          # gene -> dev / test
+        "training_table": "training_table.parquet",              # score table + likelihoods + split
+    }
+    assert name in files, f"Name has to be from {list(files)}"
+    return f"{SCALLIONML_ROOT}/inputs/{files[name]}"
+
+
+def get_scallionml_cv_path(name: str):
+    files = {
+        "search_trials": "search_trials.tsv",                    # every setting of every model
+        "search_summary": "search_summary.tsv",                  # best setting per model
+        "search_best_params": "search_best_params.json",         # selected setting per tuned model
+        "fold_noise": "fold_noise.tsv",                          # candidates over random fold assignments
+    }
+    assert name in files, f"Name has to be from {list(files)}"
+    return f"{SCALLIONML_ROOT}/cv/{files[name]}"
+
+
+def get_scallionml_model_path(name: str):
+    files = {
+        "model": "model.pkl",                                    # VotingRegressor of the five fits
+        "metadata": "metadata.json",
+        "heldout_fits": "heldout_single_fits.tsv",               # held-out genes: each fit and their mean
+    }
+    assert name in files, f"Name has to be from {list(files)}"
+    return f"{SCALLIONML_ROOT}/model/{files[name]}"
+
+
+def get_scallionml_prediction_path(name: str):
+    files = {
+        "genebass_production": "genebass_production.parquet",    # model fitted on all genes
+        "genebass_crossfit": "genebass_crossfit.parquet",        # no gene scored by a model trained on it
+        "genebass_weights": "genebass_weights.tsv.gz",           # burden weights (calibrate.py)
+        "genebass_predictions": "genebass_scallionML_predictions.tsv.gz",
+        "calibration_curves": "calibration_curves.tsv",
+        "imputation_summary": "imputation_summary.tsv",
+        "all_missense": "all_missense_scallionML.parquet",       # every possible missense variant
+    }
+    assert name in files, f"Name has to be from {list(files)}"
+    return f"{SCALLIONML_ROOT}/predictions/{files[name]}"
+
+
+def get_scallionml_results_path(result_type: str, name: str):
+    assert result_type in ["figures", "tables"], "Name has to be from ['figures', 'tables']"
+    return f"{SCALLIONML_ROOT}/results/{result_type}/{name}"

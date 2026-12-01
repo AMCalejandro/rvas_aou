@@ -2,9 +2,7 @@ import argparse
 import json
 
 import pandas as pd
-import pyarrow as pa
 import pyarrow.dataset as ds
-import pyarrow.parquet as pq
 
 from utils.io import path_exists
 from utils.processing import dedupe_genebass_vsm, load_gene_symbol_to_ensg
@@ -28,19 +26,6 @@ CLINVAR_COLS = [
     'CLNREVSTAT_flat', 'CLNREVSTAT_numeric',
 ]
 
-# scallion_vsm and vsm_all: paths of the earlier runs
-SCALLION_COLS = [
-    'chrom', 'pos', 'ref', 'alt', 'mean_AC', 'gene_symbol',
-    'scallion_llr', 'scallion_prob_lof_signed', 'scallion_prob_mixture'
-]
-SCALLION_PRIOR_COLS = [
-    'traits_used', 'lr_spread', 'hq', 'hq_strict',
-    'scallion_mean_clinvar', 'scallion_prob_lof_like_clinvar', 'scallion_var_clinvar',
-    'scallion_kl_to_prior_clinvar', 'scallion_at_prior_clinvar',
-    'scallion_mean_eb', 'scallion_prob_lof_like_eb', 'scallion_var_eb',
-    'scallion_kl_to_prior_eb', 'scallion_at_prior_eb',
-]
-DEFAULT_VSM_ALL_OUTPUT_PATH = 'gs://aou_amc/scallion/data/predictions/all_missense.parquet'
 
 
 def init_hail(merge_type):
@@ -180,70 +165,6 @@ def merge_clinvar_vsm(overwrite: bool = False):
     print(f"-> {out}  {len(merged):,} rows")
 
 
-##################### EARLIER RUNS (until scallionML is ported) #####################
-def merge_scallion_vsm(args):
-    scallion_prefix = args.scallion_prefix
-    if not scallion_prefix:
-        raise ValueError("--scallion-prefix is required when --merge-type is 'scallion_vsm'")
-    hl = init_hail("scallion_vsm")
-
-    scallion_path           = f'gs://aou_amc/scallion/results_final/{scallion_prefix}/scallion_concatenated_qc.tsv'
-    data_processed_tmp_path = f'gs://aou_amc/scallion/training/input_data/scallion_w_vsm_{scallion_prefix}_tmp.tsv.gz'
-    data_processed_path     = f'gs://aou_amc/scallion/training/input_data/scallion_w_vsm_{scallion_prefix}.tsv.gz'
-    print(f"scallion_path: {scallion_path}")
-    print(f"data_processed_path: {data_processed_path}")
-
-    if not hl.hadoop_exists(data_processed_path) or args.overwrite:
-        if not hl.hadoop_exists(data_processed_tmp_path) or args.overwrite:
-            scallion = pd.read_csv(scallion_path, sep='\t')
-            pattern = r'(?P<chrom>chr\w+):(?P<pos>\d+)_(?P<ref>[ACGT]+)/(?P<alt>[ACGT]+)'
-            scallion[KEY] = scallion['markerID'].str.extract(pattern)
-            scallion['pos'] = scallion['pos'].astype(int)
-            scallion = scallion[[c for c in SCALLION_COLS + SCALLION_PRIOR_COLS if c in scallion.columns]]
-
-            gene_symbol_idx = scallion.columns.get_loc('gene_symbol')
-            ensembl_ids = scallion['gene_symbol'].map(load_gene_symbol_to_ensg())
-            scallion.insert(gene_symbol_idx + 1, 'ensembl_id', ensembl_ids)
-            scallion.to_csv(data_processed_tmp_path, sep='\t', index=False)
-        else:
-            scallion = pd.read_csv(data_processed_tmp_path, sep='\t')
-
-        scores = read_vsms(scallion)
-        merged = scallion.merge(scores, on=KEY, how='inner')
-        merged.to_csv(data_processed_path, sep='\t', index=False)
-
-    elif args.spearman_vsm_scallion:
-        print(f"{data_processed_path} already exists; loading it for the correlation analysis.")
-        merged = pd.read_csv(data_processed_path, sep='\t')
-        from utils.correlation import compare_scores_by_scallion_group
-
-        compare_scores_by_scallion_group(
-            merged,
-            prob_col='scallion_prob_mixture',
-            results_path=f'gs://aou_amc/scallion/results/{scallion_prefix}/vsms_vs_scallion/spearman_vsm_scallion.tsv',
-            figure_path=f'gs://aou_amc/scallion/results/{scallion_prefix}/vsms_vs_scallion/spearman_vsm_scallion.png',
-        )
-
-
-def write_vsm_all(args):
-    output_path = args.vsm_all_output_path
-    if path_exists(output_path) and not args.overwrite:
-        print(f"[i] {output_path} exists; use --overwrite to write again.")
-        return
-    dataset = ds.dataset(VSM_PARQUET, format="parquet")
-    writer = None
-    total_rows = 0
-    for batch in dataset.to_batches(columns=VSMS_COLS):
-        table = pa.Table.from_batches([batch])
-        if writer is None:
-            writer = pq.ParquetWriter(output_path, table.schema)
-        writer.write_table(table)
-        total_rows += table.num_rows
-        print(f"  {total_rows} rows written so far", flush=True)
-    writer.close()
-    print(f"Wrote {total_rows} rows -> {output_path}")
-
-
 def main(args):
     print(f"merge_type '{args.merge_type}'")
     if args.merge_type == 'genebass_vsm':
@@ -256,16 +177,12 @@ def main(args):
             export_clinvar_variants(args)
         if not args.skip_merge:
             merge_clinvar_vsm(args.overwrite)
-    elif args.merge_type == 'scallion_vsm':
-        merge_scallion_vsm(args)
-    elif args.merge_type == 'vsm_all':
-        write_vsm_all(args)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Merge variant tables with the variant effect predictors")
     parser.add_argument('--merge-type', type=str, required=True,
-                        choices=['genebass_vsm', 'clinvar_vsm', 'scallion_vsm', 'vsm_all'])
+                        choices=['genebass_vsm', 'clinvar_vsm'])
     parser.add_argument('--overwrite', action='store_true',
                         help="Write the outputs again even if they exist.")
     parser.add_argument('--export-variants', action='store_true',
@@ -277,11 +194,5 @@ if __name__ == '__main__':
     parser.add_argument('--missense-enrichment', action='store_true',
                         help="(clinvar_vsm) Also select the genes with high and low enrichment of "
                              "deleterious missense variants.")
-    parser.add_argument('--scallion-prefix', type=str, default=None,
-                        help="(scallion_vsm) Name of the earlier scoring run.")
-    parser.add_argument('--spearman-vsm-scallion', action='store_true',
-                        help="(scallion_vsm) Run the predictor-vs-score comparison on an existing merge.")
-    parser.add_argument('--vsm-all-output-path', type=str, default=DEFAULT_VSM_ALL_OUTPUT_PATH,
-                        help="(vsm_all) Where to write the predictor columns of every variant.")
     args = parser.parse_args()
     main(args)

@@ -24,7 +24,7 @@ def apply_scallion_qc(
         qc_numeric_pass  : max_rel_jitter <= thresh
         qc_pass          : all of the above
 
-    fit_pvalue is a goodness-of-fit check, not a discovery statistic: it flags variants whose
+    fit_pvalue is a goodness-of-fit check: it flags variants whose
     effects fit none of the five classes, for which the score has no meaning. max_rel_jitter flags
     variants whose covariance was materially reshaped by regularization.
 
