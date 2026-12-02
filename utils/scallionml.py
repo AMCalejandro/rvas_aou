@@ -1,3 +1,4 @@
+import hashlib
 import json
 from functools import lru_cache
 
@@ -14,9 +15,8 @@ from utils.resources import (
     MEAN5_SEEDS,
     N_FOLDS,
     SCALLIONML_FEATURES as FEATURES,
+    SCALLIONML_PARAMS,
     SCORE,
-    SPLIT_SEED,
-    TEST_FRAC,
     get_processed_path,
     get_scallionml_cv_path,
     get_scallionml_input_path,
@@ -25,6 +25,7 @@ from utils.resources import (
 
 KEY = ["chrom", "pos", "ref", "alt"]
 ML_NAME, ML_SINGLE = "mono_hgb5", "mono_hgb"      # scallionML (mean of five fits), one of its fits
+SEED_COLS = [f"scallionML_s{s}" for s in MEAN5_SEEDS]
 N_JOBS = 12                                       # threads of LightGBM and XGBoost
 MIN_GENE_N = 30                                   # informative variants for a per-gene correlation
 
@@ -38,16 +39,32 @@ PREDICTOR_NAMES = {
 
 
 # ---------------------------------------------------------------------------
-# gene split
+# gene folds: every evaluation is cross-fitted, each gene scored by fits that did not see it
 # ---------------------------------------------------------------------------
-def gene_split(multi_trait):
-    """80/20 development/test split of genes, stratified by single- vs multi-trait.
-    multi_trait: boolean Series indexed by gene symbol. Returns the set of test genes."""
-    genes = multi_trait.sort_index()
-    test = set()
-    for _, g in genes.groupby(genes):
-        test |= set(g.sample(frac=TEST_FRAC, random_state=SPLIT_SEED).index)
-    return test
+def gene_fold(genes):
+    """Fold of a gene symbol: md5 of the symbol, modulo the number of folds."""
+    u = pd.Series(pd.unique(genes))
+    f = u.map(lambda g: int(hashlib.md5(str(g).encode()).hexdigest(), 16) % N_FOLDS)
+    return pd.Series(genes).map(dict(zip(u, f))).to_numpy()
+
+
+def folds_of(fold):
+    """(training rows, scored rows) of each fold, from the fold of every row."""
+    fold = np.asarray(fold)
+    return [(np.flatnonzero(fold != k), np.flatnonzero(fold == k)) for k in range(N_FOLDS)]
+
+
+def gene_folds(df):
+    """The folds of the evaluation: by gene_fold, the folds of the Genebass cross-fit (predict.py)."""
+    return folds_of(gene_fold(df.gene_symbol))
+
+
+def random_folds(df, seed):
+    """A random assignment of the genes to the folds (train.py --fold-noise): genes in sorted order, permuted,
+    modulo the number of folds."""
+    genes = np.array(sorted(df.gene_symbol.unique()))
+    g2f = pd.Series(np.random.default_rng(seed).permutation(len(genes)) % N_FOLDS, index=genes)
+    return folds_of(df.gene_symbol.map(g2f).to_numpy())
 
 
 # ---------------------------------------------------------------------------
@@ -157,10 +174,12 @@ def selected_params():
         return json.load(f)
 
 
-def model_params(name, params=None):
-    """Settings of a model; the mean of five takes those of the single fit, untuned models none."""
-    params = selected_params() if params is None else params
-    return params[ML_SINGLE] if name == ML_NAME else params.get(name, {})
+def model_params(name):
+    """Settings of a model: scallionML and its single fit the fixed SCALLIONML_PARAMS, the other tuned models
+    their search winner, untuned models none."""
+    if name in (ML_NAME, ML_SINGLE):
+        return dict(SCALLIONML_PARAMS)
+    return selected_params().get(name, {}) if name in TUNABLE else {}
 
 
 TUNABLE = ("mono_gam", "mono_hgb", "mono_lgbm", "mono_xgb", "free_xgb")
@@ -240,35 +259,14 @@ def auroc(y, s):
     return (r[y == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * n0)
 
 
-def group_folds(dev):
-    """Gene -> fold of the development genes: 5 folds balanced by variant count, the algorithm of scikit-learn's
-    GroupKFold (largest gene first, into the fold with the fewest variants). GroupKFold orders genes of equal
-    size with an unstable sort, which differs between CPUs; here they are ordered by symbol, so the folds are
-    the same on every machine."""
-    n = dev.groupby("gene_symbol").size()
-    order = sorted(n.index, key=lambda g: (-n[g], g))
-    load, g2f = np.zeros(N_FOLDS), {}
-    for g in order:
-        k = int(np.argmin(load))                  # first of equally light folds
-        load[k] += n[g]
-        g2f[g] = k
-    return pd.Series(g2f, name="fold").rename_axis("gene_symbol").sort_index()
-
-
-def dev_folds(dev):
-    """5-fold split of the development rows, grouped by gene (group_folds)."""
-    fold = dev.gene_symbol.map(group_folds(dev)).to_numpy(int)
-    return [(np.where(fold != k)[0], np.where(fold == k)[0]) for k in range(N_FOLDS)]
-
-
-def oof(dev, folds, model, params, features=FEATURES):
-    """Out-of-fold predictions of one model on the development rows."""
-    pred = np.full(len(dev), np.nan)
-    y = dev[SCORE].to_numpy()
+def oof(df, folds, model, params, features=FEATURES):
+    """Out-of-fold predictions of one model: each row scored by the fit that left out its fold."""
+    pred = np.full(len(df), np.nan)
+    y = df[SCORE].to_numpy()
     for tr, te in folds:
         est = build(model, len(features), **params)
-        est.fit(dev.iloc[tr][features], y[tr])
-        pred[te] = est.predict(dev.iloc[te][features])
+        est.fit(df.iloc[tr][features], y[tr])
+        pred[te] = est.predict(df.iloc[te][features])
     return pred
 
 
@@ -276,15 +274,17 @@ def oof(dev, folds, model, params, features=FEATURES):
 # loaders
 # ---------------------------------------------------------------------------
 def load_training_table(columns=None):
-    """One row per scored variant: Scallion score, likelihoods, predictors, gene split (train.py --build-table)."""
+    """One row per scored variant: Scallion score, likelihoods, predictors, gene fold (train.py --build-table)."""
     return pd.read_parquet(get_scallionml_input_path("training_table"), columns=columns)
 
 
-def load_dev_test():
-    df = load_training_table()
-    dev = df[df.split == "dev"].reset_index(drop=True)
-    test = df[df.split == "test"].reset_index(drop=True)
-    return df, dev, test
+def load_oof(df):
+    """Out-of-fold scallionML (train.py --fit), in the row order of df: the five fits and their mean."""
+    o = pd.read_parquet(get_scallionml_cv_path("oof_predictions"))
+    assert o.markerID.is_unique and df.markerID.is_unique, "markerID is not one row per variant"
+    o = o.set_index("markerID").loc[df.markerID.to_numpy()]
+    assert (o.gene_symbol.to_numpy() == df.gene_symbol.to_numpy()).all()
+    return o.reset_index()
 
 
 def load_model():

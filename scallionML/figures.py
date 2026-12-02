@@ -22,7 +22,7 @@ from utils.plotting import (
     save_figure,
     use_style,
 )
-from utils.resources import SCORE, get_scallionml_results_path
+from utils.resources import SCORE, get_scallionml_cv_path, get_scallionml_results_path
 from utils.scallionml import ML_NAME, PREDICTOR_NAMES as NAMES
 
 FIG_DIR = get_scallionml_results_path("figures", "").rstrip("/")
@@ -45,7 +45,7 @@ def axes_mm(fig, x, y, w, h, page):
 
 
 # ---------------------------------------------------------------------------
-# Fig 4: design, held-out ranking, ClinVar, LoF-like share by percentile
+# Fig 4: design, cross-fitted ranking, ClinVar, LoF-like share by percentile
 # ---------------------------------------------------------------------------
 FIG4 = (183, 128)
 ROWS_TOP = ["scallionML", "scallionML_no_clinvar_trained", "rank_mean"]
@@ -88,9 +88,9 @@ def fig4_dots(ax, tab, order, col, lo, hi):
 
 def fig4_overview():
     st = read_json("overview_stats.json")
-    rank = read_tsv("heldout_ranking.tsv")
+    rank = read_tsv("crossfit_ranking.tsv")
     cv = read_tsv("clinvar_unscored_genes.tsv")
-    byp = read_tsv("heldout_by_percentile.tsv")
+    byp = read_tsv("crossfit_by_percentile.tsv")
     W, H = FIG4
     fig = plt.figure(figsize=(W * MM, H * MM))
 
@@ -110,16 +110,18 @@ def fig4_overview():
     box(ax, 127, 9, 50, 15, "Output: predicted LoF-likeness",
         [f"{st['genebass_missense_variants']:,} missense variants", f"{st['genebass_genes']:,} genes"])
     arrow(ax, 62, 24, 70, 19.5); arrow(ax, 62, 8.5, 70, 13.5); arrow(ax, 116, 16.5, 127, 16.5)
-    x0, w = 70, 46                                     # gene split
-    wd = w * st["dev_genes"] / st["train_genes"]
-    ax.add_patch(Rectangle((x0, 3.2), wd, 2.2, fc=C_GREY_LIGHT, ec="none"))
-    ax.add_patch(Rectangle((x0 + wd, 3.2), w - wd, 2.2, fc=C_INK, ec="none"))
-    ax.text(x0, 6.1, f"{st['dev_genes']} genes: model selection", fontsize=FS_ANNOT, va="bottom", ha="left")
-    ax.text(x0 + w, 2.5, f"{st['test_genes']} genes held out (b, d)", fontsize=FS_ANNOT, va="top", ha="right")
+    x0, w = 70, 46                                     # gene folds: each scored by the fits that left it out
+    x = x0
+    for k, n in enumerate(st["fold_genes"]):
+        wk = w * n / st["train_genes"]
+        ax.add_patch(Rectangle((x, 3.2), wk, 2.2, fc=C_INK if k == 0 else C_GREY_LIGHT, ec="white", lw=0.4))
+        x += wk
+    ax.text(x0, 6.1, f"{st['n_folds']} folds of genes, each scored by", fontsize=FS_ANNOT, va="bottom", ha="left")
+    ax.text(x0 + w, 2.5, "models fitted without it (b, d)", fontsize=FS_ANNOT, va="top", ha="right")
     ax.text(127 + 2, 6.1, f"ClinVar, {st['clinvar_genes']:,} genes without", fontsize=FS_ANNOT, va="bottom", ha="left")
     ax.text(127 + 2, 5.6, "a Scallion score (c)", fontsize=FS_ANNOT, va="top", ha="left")
 
-    # b. within-gene rank correlation with the Scallion score, held-out genes
+    # b. within-gene rank correlation with the Scallion score, cross-fitted
     singles = rank[~rank.model.isin(ROWS_TOP + ["scallionML_single_fit"])].sort_values(
         "rho_within", ascending=False).model.tolist()
     order = ROWS_TOP + singles
@@ -140,7 +142,7 @@ def fig4_overview():
     ax.set_xlabel("ClinVar AUROC, genes\nwithout a Scallion score")
     panel_label(ax, "c", dx=-6)
 
-    # d. share of LoF-like variants by percentile of the prediction, held-out genes
+    # d. share of LoF-like variants by percentile of the prediction, cross-fitted
     ax = axes_mm(fig, 136, 10, 44, 72, FIG4)
     g = byp[byp.percentile == "global"]
     bins = g[g.model == "scallionML"].bin.tolist()
@@ -150,7 +152,7 @@ def fig4_overview():
         ax.errorbar(x + dx, t.pct_lof_like, yerr=[t.pct_lof_like - t.pct_ci_low, t.pct_ci_high - t.pct_lof_like],
                     color=c, lw=LW_DATA, elinewidth=LW_REF, marker="o", ms=3, mec="white", mew=0.4, capsize=0,
                     clip_on=False, label=lab)
-    base = st["test_informative_lof_like_pct"]
+    base = st["informative_lof_like_pct"]
     ax.axhline(base, color=C_INK, lw=LW_REF, ls=(0, (3, 2)))
     ax.text(len(bins) - 0.65, base - 0.35, "All informative variants", fontsize=FS_ANNOT, ha="right", va="top")
     h, l = ax.get_legend_handles_labels()
@@ -158,7 +160,7 @@ def fig4_overview():
     ax.set_xticks(x, bins, rotation=0)
     ax.set_xlim(-0.4, len(bins) - 0.6)
     ax.set_ylim(0, 24); ax.set_yticks([0, 5, 10, 15, 20])
-    ax.set_xlabel("Percentile of the prediction,\nheld-out genes")
+    ax.set_xlabel("Percentile of the prediction,\ncross-fitted")
     ax.set_ylabel("LoF-like variants (Scallion score > 0.5) (%)")
     panel_label(ax, "d", dx=-24)
 
@@ -178,7 +180,7 @@ def ext_fig2_monotone():
     pdp = read_tsv("monotone_partial_dependence.tsv")
     dec = read_tsv("monotone_decomposition.tsv")
     adj = read_tsv("monotone_constraint_adjustment.tsv").set_index("predictor")
-    n_loeuf = read_json("monotone_constraint_stats.json")["dev_genes_with_loeuf"]
+    n_loeuf = read_json("monotone_constraint_stats.json")["genes_with_loeuf"]
     W, H = EXT2
     fig = plt.figure(figsize=(W * MM, H * MM))
 
@@ -225,7 +227,7 @@ def ext_fig2_monotone():
     ax.legend(loc="upper left", ncol=1, handletextpad=0.2, borderaxespad=0, labelspacing=0.3)
     panel_label(ax, "b", dx=-3)
 
-    # c. the gene-level relationship for one predictor: gene means, development genes
+    # c. the gene-level relationship for one predictor: gene means, all genes
     ax = axes_mm(fig, 114, 72, 27, 42, EXT2)
     g = gm.dropna(subset=[GENE_FEATURE])
     ax.scatter(g[GENE_FEATURE], g[SCORE], s=np.clip(g.n_informative, 10, 1500) ** 0.5 * 0.45, c=C_GREY, alpha=0.55,
@@ -258,19 +260,15 @@ def ext_fig2_monotone():
 
     # e. what the unconstrained model gains: between genes, not within genes
     ax = axes_mm(fig, 132, 12, 48, 42, EXT2)
-    rows = [(s, c) for s in ("cross-validation", "held-out genes") for c in ("between", "within")]
-    lab = {"cross-validation": "Cross-validation", "held-out genes": "Held-out genes"}
-    for i, (s, c) in enumerate(rows):
-        y = i + (0.5 if i >= 2 else 0)
+    for i, c in enumerate(("between", "within")):
         for m, dy, kw in (("free_xgb", -0.15, dict(mfc="white", mec=C_GREY)), (ML_NAME, 0.15, dict(mfc=C_INK, mec=C_INK))):
-            r = dec[(dec.set == s) & (dec.component == c) & (dec.model == m)].iloc[0]
-            ax.plot([r.ci_low, r.ci_high], [y + dy, y + dy], color=kw["mec"], lw=LW_REF, solid_capstyle="butt")
-            ax.plot(r.rho, y + dy, "o", ms=3.2, mew=0.6, **kw)
-    ax.set_yticks([0, 1, 2.5, 3.5], ["Between genes", "Within genes"] * 2)
-    for y0, s in ((-0.75, "cross-validation"), (1.75, "held-out genes")):
-        n = int(dec[dec.set == s].n_genes.iloc[0])
-        ax.text(0.005, y0, f"{lab[s]}, {n} genes", fontsize=FS_ANNOT, ha="left", va="center", fontweight="bold")
-    ax.set_ylim(4.1, -1.2)
+            r = dec[(dec.component == c) & (dec.model == m)].iloc[0]
+            ax.plot([r.ci_low, r.ci_high], [i + dy, i + dy], color=kw["mec"], lw=LW_REF, solid_capstyle="butt")
+            ax.plot(r.rho, i + dy, "o", ms=3.2, mew=0.6, **kw)
+    ax.set_yticks([0, 1], ["Between genes", "Within genes"])
+    n = int(dec.n_genes.iloc[0])
+    ax.text(0.005, -0.75, f"Cross-fitted, {n} genes", fontsize=FS_ANNOT, ha="left", va="center", fontweight="bold")
+    ax.set_ylim(1.6, -1.2)
     ax.set_xlim(0, 0.52); ax.set_xticks([0, 0.1, 0.2, 0.3, 0.4, 0.5])
     ax.tick_params(axis="y", length=0, pad=3)
     ax.spines["left"].set_visible(False)
@@ -329,36 +327,50 @@ def ext3_dots(ax, bm, sname, comp):
 def ext_fig3_model_comparison():
     bm = read_tsv("benchmark_models.tsv")
     tr = read_tsv("benchmark_hyperparameter_trials.tsv")
+    with open_file(get_scallionml_cv_path("fold_noise")) as f:
+        fn = pd.read_csv(f, sep="\t")
+    fn = fn[(fn.folds == "random") & ((fn.model != ML_NAME) | (fn.candidate == "scallionML"))]
     W, H = EXT3
     fig = plt.figure(figsize=(W * MM, H * MM))
     x0, w, gap, y0, h = 43, 30, 5.5, 13, 54
 
-    # a, b. within genes: cross-validation in the development genes, then the held-out genes
-    for j, (letter, sname, title) in enumerate((("a", "cross-validation", "Within genes,\ncross-validation"),
-                                                ("b", "held-out genes", "Within genes,\nheld-out genes"))):
-        ax = axes_mm(fig, x0 + j * (w + gap), y0, w, h, EXT3)
-        ext3_dots(ax, bm, sname, "within")
-        ax.set_xlim(0.12, 0.25); ax.set_xticks([0.15, 0.20, 0.25], ["0.15", "0.20", "0.25"])
-        ax.set_title(title, fontsize=FS_LABEL, pad=4)
-        if j == 0:
-            ax.set_yticks(range(len(ORDER)), [LABEL[m] for m in ORDER])
-            ax.tick_params(axis="y", length=0, pad=3)
-            ax.get_yticklabels()[0].set_fontweight("bold")
-        panel_label(ax, letter, dx=-112 if j == 0 else -6, dy=14)
+    # a. within genes, cross-fitted (the folds of the Genebass cross-fit)
+    ax = axes_mm(fig, x0, y0, w, h, EXT3)
+    ext3_dots(ax, bm, "cross-fitted", "within")
+    ax.set_xlim(0.12, 0.25); ax.set_xticks([0.15, 0.20, 0.25], ["0.15", "0.20", "0.25"])
+    ax.set_title("Within genes,\ncross-fitted", fontsize=FS_LABEL, pad=4)
+    ax.set_yticks(range(len(ORDER)), [LABEL[m] for m in ORDER])
+    ax.tick_params(axis="y", length=0, pad=3)
+    ax.get_yticklabels()[0].set_fontweight("bold")
+    panel_label(ax, "a", dx=-112, dy=14)
 
-    # c. between genes (cross-validation)
+    # b. within genes over random assignments of the genes to the folds: one tick per assignment, dot = mean
+    ax = axes_mm(fig, x0 + (w + gap), y0, w, h, EXT3)
+    ext3_frame(ax, ref=fn[fn.model == ML_NAME].rho_hq_within.mean())
+    for i, m in enumerate(ORDER):
+        t = fn[fn.model == m]
+        if len(t) == 0:
+            continue
+        k = ext3_marker(m)
+        ax.plot(t.rho_hq_within, np.full(len(t), i), "|", ms=4.5, mew=0.5, color=C_GREY, zorder=2)
+        ax.plot(t.rho_hq_within.mean(), i, ls="none", ms=3.2 if k["marker"] == "o" else 2.8, mew=0.6, zorder=3, **k)
+    ax.set_xlim(0.12, 0.25); ax.set_xticks([0.15, 0.20, 0.25], ["0.15", "0.20", "0.25"])
+    ax.set_title(f"Within genes, {fn.assignment.nunique()}\nfold assignments", fontsize=FS_LABEL, pad=4)
+    panel_label(ax, "b", dx=-6, dy=14)
+
+    # c. between genes, cross-fitted
     ax = axes_mm(fig, x0 + 2 * (w + gap), y0, w, h, EXT3)
-    ext3_dots(ax, bm, "cross-validation", "between")
+    ext3_dots(ax, bm, "cross-fitted", "between")
     ax.set_xlim(-0.05, 0.35); ax.set_xticks([0, 0.1, 0.2, 0.3])
-    ax.set_title("Between genes,\ncross-validation", fontsize=FS_LABEL, pad=4)
+    ax.set_title("Between genes,\ncross-fitted", fontsize=FS_LABEL, pad=4)
     panel_label(ax, "c", dx=-6, dy=14)
     fig.text((x0 + 1.5 * w + gap) / W, 2.2 / H, "Spearman correlation with the Scallion score", ha="center",
              va="bottom", fontsize=FS_LABEL)
 
-    # d. the 12 settings of each tuned model (within-gene correlation in cross-validation, the selection criterion)
+    # d. the 12 settings of each tuned model (within-gene correlation, cross-fitted); dot = the setting used
     ax = axes_mm(fig, x0 + 3 * (w + gap), y0, w, h, EXT3)
     ext3_frame(ax)
-    within = bm[(bm.set == "cross-validation") & (bm.component == "within")].set_index("model").rho
+    within = bm[(bm.set == "cross-fitted") & (bm.component == "within")].set_index("model").rho
     for i, m in enumerate(ORDER):
         t = tr[tr.model == m]
         k = ext3_marker(m)
@@ -390,7 +402,7 @@ def ext_fig4_predictor_contribution():
     W, H = EXT4
     fig = plt.figure(figsize=(W * MM, H * MM))
 
-    # a. permutation of one predictor in the held-out genes
+    # a. permutation of one predictor, cross-fitted
     ax = axes_mm(fig, 20, 12, 30, 80, EXT4)
     for i, r in perm.iterrows():
         ax.plot([r.drop_within_low, r.drop_within_high], [i, i], color=C_INK, lw=LW_REF, solid_capstyle="butt")

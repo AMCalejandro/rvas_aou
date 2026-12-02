@@ -165,18 +165,21 @@ SCALLIONML_FEATURES = ["AM", "mcap", "esm1b", "gmvp", "phylop", "sift", "cadd", 
                        "ESM_1v", "EVE", "popEVE", "MisFit_D", "MisFit_S", "mpc", "polyphen"]
 CLINVAR_TRAINED = ["gmvp", "mcap", "mpc", "polyphen"]       # trained on ClinVar- or HGMD-type labels
 MEAN5_SEEDS = (0, 1, 2, 3, 4)                     # scallionML = mean of five fits with these random_state
-# The settings of each tuned model are chosen by train.py --search (5-fold CV on the development genes, the
-# setting with the highest within-gene correlation) and read from get_scallionml_cv_path("search_best_params").
+# Settings of each of the five fits of scallionML, fixed. A setting of the search grid (train.py --search): of the
+# 12 searched it has the highest pooled correlation, and within genes it is within the noise of the fold assignment
+# of the best one (train.py --fold-noise).
+SCALLIONML_PARAMS = {"learning_rate": 0.05, "max_iter": 800, "max_leaf_nodes": 7, "min_samples_leaf": 100,
+                     "l2_regularization": 10.0}
+# The settings of the other tuned models are chosen by train.py --search (5-fold CV over all genes, the setting
+# with the highest within-gene correlation) and read from get_scallionml_cv_path("search_best_params").
 SELECTION_METRIC = "rho_hq_within"               # Spearman after subtraction of gene means, informative variants
-SPLIT_SEED, TEST_FRAC = 20261028, 0.2            # gene split: 80/20, stratified by single/multi-trait
-N_FOLDS = 5                                      # gene-grouped cross-validation
+N_FOLDS = 5                                      # gene-grouped cross-fitting: fold = md5 of the gene symbol mod 5
 
 
 ##################### SCALLIONML PATHS #####################
 def get_scallionml_input_path(name: str):
     files = {
-        "gene_split": "gene_split.tsv",                          # gene -> dev / test
-        "training_table": "training_table.parquet",              # score table + likelihoods + split
+        "training_table": "training_table.parquet",              # score table + likelihoods + fold
     }
     assert name in files, f"Name has to be from {list(files)}"
     return f"{SCALLIONML_ROOT}/inputs/{files[name]}"
@@ -188,6 +191,7 @@ def get_scallionml_cv_path(name: str):
         "search_summary": "search_summary.tsv",                  # best setting per model
         "search_best_params": "search_best_params.json",         # selected setting per tuned model
         "fold_noise": "fold_noise.tsv",                          # candidates over random fold assignments
+        "oof_predictions": "oof_predictions.parquet",            # scallionML out-of-fold, every training variant
     }
     assert name in files, f"Name has to be from {list(files)}"
     return f"{SCALLIONML_ROOT}/cv/{files[name]}"
@@ -197,7 +201,7 @@ def get_scallionml_model_path(name: str):
     files = {
         "model": "model.pkl",                                    # VotingRegressor of the five fits
         "metadata": "metadata.json",
-        "heldout_fits": "heldout_single_fits.tsv",               # held-out genes: each fit and their mean
+        "oof_fits": "oof_single_fits.tsv",                       # out-of-fold: each fit and their mean
     }
     assert name in files, f"Name has to be from {list(files)}"
     return f"{SCALLIONML_ROOT}/model/{files[name]}"

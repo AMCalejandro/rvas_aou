@@ -24,16 +24,17 @@ from utils.scallion import load_scores
 from utils.scallionml import (
     ML_NAME,
     ML_SINGLE,
-    N_FOLDS,
+    SEED_COLS,
     TUNABLE,
-    dev_folds,
-    gene_split,
-    load_dev_test,
+    gene_fold,
+    gene_folds,
     load_training_table,
     metrics,
     model_params,
     oof,
+    random_folds,
     sample_params,
+    selected_params,
 )
 
 N_TRIALS = 12                                     # random settings per tuned model in the search
@@ -41,7 +42,7 @@ N_ASSIGNMENTS = 20                                # random fold assignments in -
 
 
 # ---------------------------------------------------------------------------
-# 1. training table and gene split
+# 1. training table
 # ---------------------------------------------------------------------------
 def build_training_table(overwrite):
     out = get_scallionml_input_path("training_table")
@@ -57,25 +58,19 @@ def build_training_table(overwrite):
     # traits_used is per variant, capped by the number of traits of the gene
     df["gene_traits"] = df.groupby("gene_symbol").traits_used.transform("max")
     df["multi_trait"] = df.gene_traits >= 2
-
-    # 80/20 split of the genes, stratified by single- or multi-trait
-    test = gene_split(df.groupby("gene_symbol").multi_trait.first())
-    df["split"] = np.where(df.gene_symbol.isin(test), "test", "dev")
-    genes = df.groupby("gene_symbol").agg(multi_trait=("multi_trait", "first"), split=("split", "first"))
-    print(f"{len(df):,} variants, {len(genes)} genes: {int((genes.split == 'dev').sum())} development, "
-          f"{int((genes.split == 'test').sum())} held out ({int(df[df.split == 'test'].hq.sum()):,} informative "
-          f"held-out variants)")
-    print(genes.groupby(["split", "multi_trait"]).size().rename("genes").to_string())
-
-    with open_file(get_scallionml_input_path("gene_split"), "w") as f:
-        genes.reset_index().to_csv(f, sep="\t", index=False)
+    # fold of the gene in every cross-fitted evaluation and in the Genebass cross-fit
+    df["fold"] = gene_fold(df.gene_symbol)
+    genes = df.groupby("gene_symbol").agg(fold=("fold", "first"), multi_trait=("multi_trait", "first"))
+    print(f"{len(df):,} variants, {len(genes)} genes, {int(df.hq.sum()):,} informative")
+    print(pd.DataFrame({"genes": genes.groupby("fold").size(), "multi_trait_genes": genes.groupby("fold").multi_trait.sum(),
+                        "variants": df.groupby("fold").size(), "informative": df.groupby("fold").hq.sum()}).to_string())
     with open_file(out, "wb") as f:
         df.to_parquet(f, index=False)
     print(f"-> {out}")
 
 
 # ---------------------------------------------------------------------------
-# 2. model search: gene-grouped CV on the development genes
+# 2. model search: gene-grouped CV over all genes (settings of the competitors; scallionML's are fixed)
 # ---------------------------------------------------------------------------
 def run_search(overwrite):
     out = get_scallionml_cv_path("search_trials")
@@ -83,8 +78,7 @@ def run_search(overwrite):
         print(f"[i] {out} exists; use --overwrite to run the search again.")
         return
     df = load_training_table()
-    dev = df[df.split == "dev"].reset_index(drop=True)
-    folds = dev_folds(dev)
+    folds = gene_folds(df)
     rng = np.random.default_rng(0)
     trials, best = [], {}
     models = [f"single:{f}" for f in FEATURES] + ["rank_mean", "pos_linear"] + list(TUNABLE)
@@ -92,7 +86,7 @@ def run_search(overwrite):
         configs = [sample_params(model, rng) for _ in range(N_TRIALS)] if model in TUNABLE else [{}]
         for i, p in enumerate(configs):
             t0 = time.time()
-            m = metrics(dev, oof(dev, folds, model, p))
+            m = metrics(df, oof(df, folds, model, p))
             trials.append({"model": model, "trial": i, **m, "secs": time.time() - t0, "params": json.dumps(p)})
             print(f"{model:18s} trial {i:2d}  rho_hq {m['rho_hq']:.4f}  within {m['rho_hq_within']:.4f}  "
                   f"({time.time() - t0:.0f}s)", flush=True)
@@ -107,66 +101,12 @@ def run_search(overwrite):
     with open_file(get_scallionml_cv_path("search_summary"), "w") as f:
         tab.to_csv(f, sep="\t")
     print(tab.round(4).to_string())
-    print(f"\nselected scallionML setting (highest {SELECTION_METRIC}):", best["mono_hgb"]["params"])
+    print(f"\nbest {ML_SINGLE} setting of the search (highest {SELECTION_METRIC}; a sensitivity row of "
+          f"--fold-noise, scallionML uses SCALLIONML_PARAMS):", best[ML_SINGLE]["params"])
 
 
 # ---------------------------------------------------------------------------
-# 2b. candidates over random fold assignments
-# ---------------------------------------------------------------------------
-def fold_noise(overwrite, n_assignments):
-    """Within-gene correlation of scallionML and of other candidates of the search, each over the same random
-    assignments of the development genes to five folds (seed s: genes in sorted order, permuted, modulo 5).
-    Separates a better model from a luckier fold assignment."""
-    out = get_scallionml_cv_path("fold_noise")
-    if path_exists(out) and not overwrite:
-        print(f"[i] {out} exists; use --overwrite to run it again.")
-        return
-    with open_file(get_scallionml_cv_path("search_trials")) as f:
-        trials = pd.read_csv(f, sep="\t")
-    best = lambda model, col: json.loads(trials[trials.model == model].sort_values(col, ascending=False).params.iloc[0])
-    candidates = {
-        "scallionML": (ML_NAME, model_params(ML_NAME)),
-        "mean of five, best pooled setting of the search": (ML_NAME, best("mono_hgb", "rho_hq")),
-        "one fit": (ML_SINGLE, model_params(ML_SINGLE)),
-        "LightGBM": ("mono_lgbm", model_params("mono_lgbm")),
-        "XGBoost": ("mono_xgb", model_params("mono_xgb")),
-        "AlphaMissense alone": ("single:AM", {}),
-    }
-    for k, (m, p) in candidates.items():
-        print(f"  {k}: {m} {p}")
-    df = load_training_table()
-    dev = df[df.split == "dev"].reset_index(drop=True)
-    genes = np.array(sorted(dev.gene_symbol.unique()))
-    rows = []
-    for s in range(n_assignments):
-        g2f = pd.Series(np.random.default_rng(s).permutation(len(genes)) % N_FOLDS, index=genes)
-        fold = dev.gene_symbol.map(g2f).to_numpy()
-        folds = [(np.flatnonzero(fold != k), np.flatnonzero(fold == k)) for k in range(N_FOLDS)]
-        for k, (m, p) in candidates.items():
-            t0 = time.time()
-            r = metrics(dev, oof(dev, folds, m, p))
-            rows.append({"assignment": s, "candidate": k, "model": m, **r, "secs": time.time() - t0,
-                         "params": json.dumps(p)})
-            print(f"assignment {s:2d}  {k:48s} within {r['rho_hq_within']:.4f}  pooled {r['rho_hq']:.4f}  "
-                  f"({time.time() - t0:.0f}s)", flush=True)
-    tab = pd.DataFrame(rows)
-    with open_file(out, "w") as f:
-        tab.to_csv(f, sep="\t", index=False)
-
-    # paired against scallionML, assignment by assignment
-    for col in ("rho_hq_within", "rho_hq"):
-        w = tab.pivot(index="assignment", columns="candidate", values=col)
-        d = w.sub(w["scallionML"], axis=0)
-        summ = pd.DataFrame({"mean": w.mean(), "sd": w.std(), "min": w.min(), "max": w.max(),
-                             "diff_mean": d.mean(), "diff_min": d.min(), "diff_max": d.max(),
-                             "n_better": (d > 0).sum()}).loc[list(candidates)]
-        print(f"\n{col} over {n_assignments} fold assignments (diff: candidate minus scallionML, same folds)")
-        print(summ.round(4).to_string())
-    print(f"-> {out}")
-
-
-# ---------------------------------------------------------------------------
-# 3. the model: mean of five fits, held-out genes and production fit
+# 3. the model: production fit on all genes, out-of-fold predictions
 # ---------------------------------------------------------------------------
 def voting():
     """The five fits as one scikit-learn estimator: predict() is their mean, and loading it needs no code from here."""
@@ -179,24 +119,32 @@ def fit_model(overwrite):
     if path_exists(out) and not overwrite:
         print(f"[i] {out} exists; use --overwrite to fit again.")
         return
-    df, dev, test = load_dev_test()
+    df = load_training_table()
+    y = df[SCORE].to_numpy()
 
-    # fitted on the development genes, scored on the held-out genes
-    vd = voting().fit(dev[FEATURES], dev[SCORE].to_numpy())
-    P = np.column_stack([m.predict(test[FEATURES]) for m in vd.estimators_])
-    assert np.allclose(vd.predict(test[FEATURES]), P.mean(1))
-    rows = [{"model": f"seed {s}", "n_trees": int(m.n_iter_), **metrics(test, P[:, j])}
-            for j, (s, m) in enumerate(zip(MEAN5_SEEDS, vd.estimators_))]
-    mean5 = metrics(test, P.mean(1))
-    rows.append({"model": "mean of five", "n_trees": np.nan, **mean5})
+    # out-of-fold: each gene scored by the five fits that left out its fold (the folds of the Genebass cross-fit)
+    P = np.full((len(df), len(MEAN5_SEEDS)), np.nan)
+    for k, (tr, te) in enumerate(gene_folds(df)):
+        v = voting().fit(df.iloc[tr][FEATURES], y[tr])
+        P[te] = np.column_stack([m.predict(df.iloc[te][FEATURES]) for m in v.estimators_])
+        print(f"fold {k}: fitted on {len(tr):,} rows, scored {len(te):,}", flush=True)
+    assert np.isfinite(P).all()
+    o = df[["markerID", "gene_symbol", "fold"]].copy()
+    o[SEED_COLS] = P
+    o["scallionML"] = P.mean(1)
+    with open_file(get_scallionml_cv_path("oof_predictions"), "wb") as f:
+        o.to_parquet(f, index=False)
+    rows = [{"model": f"seed {s}", **metrics(df, P[:, j])} for j, s in enumerate(MEAN5_SEEDS)]
+    mean5 = metrics(df, P.mean(1))
+    rows.append({"model": "mean of five", **mean5})
     tab = pd.DataFrame(rows)
-    with open_file(get_scallionml_model_path("heldout_fits"), "w") as f:
+    with open_file(get_scallionml_model_path("oof_fits"), "w") as f:
         tab.to_csv(f, sep="\t", index=False)
-    print(f"held-out genes: {test.gene_symbol.nunique()} genes, {int(test.hq.sum()):,} informative variants")
-    print(tab[["model", "n_trees", "rho_hq", "rho_hq_within", "rho_hq_between", "wg_rho_hq"]].round(4).to_string(index=False))
+    print(f"out-of-fold: {df.gene_symbol.nunique()} genes, {int(df.hq.sum()):,} informative variants")
+    print(tab[["model", "rho_hq", "rho_hq_within", "rho_hq_between", "wg_rho_hq"]].round(4).to_string(index=False))
 
     # production model: all genes
-    prod = voting().fit(df[FEATURES], df[SCORE].to_numpy())
+    prod = voting().fit(df[FEATURES], y)
     p = prod.predict(df[FEATURES])
     assert np.isfinite(p).all()                   # missing predictor values are handled by the trees
     with open_file(out, "wb") as f:
@@ -207,8 +155,8 @@ def fit_model(overwrite):
             "seeds": list(MEAN5_SEEDS), "n_trees_per_fit": [int(m.n_iter_) for m in prod.estimators_],
             "params": model_params(ML_SINGLE), "target": SCORE, "features": FEATURES,
             "n_train_variants": int(len(df)), "n_train_genes": int(df.gene_symbol.nunique()),
-            "heldout_test": {k: float(v) for k, v in mean5.items()},
-            "heldout_test_single_fits_within": [float(r["rho_hq_within"]) for r in rows[:-1]],
+            "out_of_fold": {k: float(v) for k, v in mean5.items()},
+            "out_of_fold_single_fits_within": [float(r["rho_hq_within"]) for r in rows[:-1]],
             "training_prediction": {"median": float(np.median(p)), "p99": float(np.percentile(p, 99)),
                                     "max": float(p.max())},
             "scikit_learn": sklearn.__version__}
@@ -217,26 +165,94 @@ def fit_model(overwrite):
     print(f"trees per fit: {meta['n_trees_per_fit']}\n-> {out}")
 
 
+# ---------------------------------------------------------------------------
+# 4. robustness: candidates over random fold assignments
+# ---------------------------------------------------------------------------
+FOLD_NOISE = {                                    # candidate -> model of the zoo
+    "scallionML": ML_NAME,
+    "scallionML, search-best setting": ML_NAME,   # the setting with the highest within-gene correlation in the search
+    "scallionML, alternative setting": ML_NAME,   # a faster setting of the search grid (ALTERNATIVE_PARAMS)
+    "one fit": ML_SINGLE,
+    "LightGBM": "mono_lgbm",
+    "XGBoost": "mono_xgb",
+    "mean rank": "rank_mean",
+    "AlphaMissense alone": "single:AM",
+}
+
+
+# sensitivity only: twice the learning rate and half the iterations of SCALLIONML_PARAMS
+ALTERNATIVE_PARAMS = {"learning_rate": 0.1, "max_iter": 400, "max_leaf_nodes": 7, "min_samples_leaf": 100,
+                      "l2_regularization": 10.0}
+
+
+def paired(tab, col, ref):
+    """Each candidate against ref over the random assignments: level, and candidate minus ref on the same folds."""
+    w = tab[tab.folds == "random"].pivot(index="assignment", columns="candidate", values=col)
+    d = w.sub(w[ref], axis=0)
+    return pd.DataFrame({"mean": w.mean(), "sd": w.std(), "min": w.min(), "max": w.max(),
+                         "diff_mean": d.mean(), "diff_sd": d.std(), "diff_min": d.min(), "diff_max": d.max(),
+                         "n_better": (d > 0).sum()}).loc[list(FOLD_NOISE)]
+
+
+def fold_noise(overwrite, n_assignments):
+    """Out-of-fold correlations of scallionML and its competitors on the md5 folds and over random assignments
+    of all genes to five folds (random_folds, seeds 0 to n - 1), each candidate on the same folds. Separates a
+    better model from a luckier fold assignment; the search-best and alternative settings show that the
+    conclusions do not depend on the fixed setting of scallionML."""
+    out = get_scallionml_cv_path("fold_noise")
+    if path_exists(out) and not overwrite:
+        print(f"[i] {out} exists; use --overwrite to run it again.")
+        return
+    params = {k: model_params(m) for k, m in FOLD_NOISE.items()}
+    params["scallionML, search-best setting"] = selected_params()[ML_SINGLE]
+    params["scallionML, alternative setting"] = ALTERNATIVE_PARAMS
+    for k, m in FOLD_NOISE.items():
+        print(f"  {k}: {m} {params[k]}")
+    df = load_training_table()
+    rows = []
+    assignments = [("md5", -1, gene_folds(df))] + [("random", s, None) for s in range(n_assignments)]
+    for kind, s, folds in assignments:
+        folds = random_folds(df, s) if folds is None else folds
+        for k, m in FOLD_NOISE.items():
+            t0 = time.time()
+            r = metrics(df, oof(df, folds, m, params[k]))
+            rows.append({"folds": kind, "assignment": s, "candidate": k, "model": m, **r, "secs": time.time() - t0,
+                         "params": json.dumps(params[k])})
+            print(f"{kind:6s} {s:2d}  {k:32s} within {r['rho_hq_within']:.4f}  pooled {r['rho_hq']:.4f}  "
+                  f"({time.time() - t0:.0f}s)", flush=True)
+    tab = pd.DataFrame(rows)
+    with open_file(out, "w") as f:
+        tab.to_csv(f, sep="\t", index=False)
+
+    print("\nmd5 folds\n" + tab[tab.folds == "md5"].set_index("candidate")[["rho_hq_within", "rho_hq", "wg_rho_hq"]]
+          .round(4).to_string())
+    for col in ("rho_hq_within", "rho_hq", "wg_rho_hq"):
+        for ref in ("scallionML", "AlphaMissense alone"):
+            print(f"\n{col} over {n_assignments} random fold assignments (diff: candidate minus {ref}, same folds)")
+            print(paired(tab, col, ref).round(4).to_string())
+    print(f"-> {out}")
+
+
 def main(args):
     if args.build_table:
         build_training_table(args.overwrite)
     if args.search:
         run_search(args.overwrite)
-    if args.fold_noise:
-        fold_noise(args.overwrite, args.n_assignments)
     if args.fit:
         fit_model(args.overwrite)
+    if args.fold_noise:
+        fold_noise(args.overwrite, args.n_assignments)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="scallionML: training table, model search, model fit.")
-    parser.add_argument("--build-table", action="store_true", help="Training table and gene split")
+    parser.add_argument("--build-table", action="store_true", help="Training table with the fold of each gene")
     parser.add_argument("--search", action="store_true",
-                        help="Cross-validated comparison of the models on the development genes; selects the settings (hours)")
-    parser.add_argument("--fold-noise", action="store_true",
-                        help="scallionML and the best settings of the search over random fold assignments (after --search)")
-    parser.add_argument("--n-assignments", type=int, default=N_ASSIGNMENTS, help="Fold assignments of --fold-noise")
+                        help="Cross-validated comparison of the models over all genes; settings of the competitors (hours)")
     parser.add_argument("--fit", action="store_true",
-                        help="Mean of five fits: held-out genes, then the production model on all genes")
+                        help="Mean of five fits: out-of-fold predictions, then the production model on all genes")
+    parser.add_argument("--fold-noise", action="store_true",
+                        help="scallionML and its competitors over random fold assignments (after --search)")
+    parser.add_argument("--n-assignments", type=int, default=N_ASSIGNMENTS, help="Fold assignments of --fold-noise")
     parser.add_argument("--overwrite", action="store_true", help="Write the outputs again")
     main(parser.parse_args())
