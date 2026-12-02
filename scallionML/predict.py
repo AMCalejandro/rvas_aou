@@ -1,5 +1,4 @@
 import argparse
-import hashlib
 import time
 
 import numpy as np
@@ -20,7 +19,7 @@ from utils.resources import (
     get_scallion_gene_table_path,
     get_scallionml_prediction_path,
 )
-from utils.scallionml import KEY, ML_SINGLE, load_model, load_training_table, model_params
+from utils.scallionml import KEY, ML_SINGLE, gene_fold, load_model, load_training_table, model_params
 
 SEED_COLS = [f"scallionML_s{s}" for s in MEAN5_SEEDS]
 PCT_COLS = ["scallionML", "AM", "mpc"]            # within-gene percentiles of the all-missense table
@@ -48,13 +47,6 @@ def gene_aliases():
             if x and x != g:
                 out[x] = g
     return out
-
-
-def gene_fold(genes):
-    """Fold of a gene symbol: md5 of the symbol, modulo the number of folds."""
-    u = pd.Series(pd.unique(genes))
-    f = u.map(lambda g: int(hashlib.md5(str(g).encode()).hexdigest(), 16) % N_FOLDS)
-    return pd.Series(genes).map(dict(zip(u, f))).to_numpy()
 
 
 # ---------------------------------------------------------------------------
