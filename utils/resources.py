@@ -6,6 +6,7 @@ EXTERNAL_ROOT = f"{ROOT}/external"            # raw third-party files
 PROCESSED_ROOT = f"{ROOT}/processed"          # written by process_data/
 SCALLION_ROOT = f"{ROOT}/scallion"
 SCALLIONML_ROOT = f"{ROOT}/scallionML"
+WEIGHTED_BURDEN_ROOT = f"{ROOT}/weighted_burden"
 TMP_BUCKET = "gs://aou_tmp"
 LOCAL_CACHE = "data"                      # git-ignored; copies of the many small per-gene run files
 
@@ -219,3 +220,37 @@ def get_scallionml_prediction_path(name: str):
 def get_scallionml_results_path(result_type: str, name: str):
     assert result_type in ["figures", "tables"], "Name has to be from ['figures', 'tables']"
     return f"{SCALLIONML_ROOT}/results/{result_type}/{name}"
+
+
+##################### WEIGHTED BURDEN PATHS #####################
+def get_weighted_burden_weights_path(name: str):
+    files = {
+        "weights": "burden_weights.tsv.gz",                      # every weight column of the burden run (weights.py)
+        "weights_ht": "burden_weights.ht",                       # the same, keyed by locus and alleles (burden.py)
+        "steep_summary": "steep_weight_summary.tsv",             # shape of the steep weights
+        "steep_curves": "steep_weight_curves.tsv",               # Scallion and ClinVar curves per fold
+        "threshold_summary": "threshold_weight_summary.tsv",     # size and overlap of the masks
+    }
+    assert name in files, f"Name has to be from {list(files)}"
+    return f"{WEIGHTED_BURDEN_ROOT}/weights/{files[name]}"
+
+
+def get_weighted_burden_run_path(name: str, test: bool = False):
+    """Outputs of burden.py; --test writes under burden/test/."""
+    files = {
+        "qt_burden_mt": "qt_burden.mt",                          # quantitative: z per gene x trait x weight
+        "qt_burden": "qt_burden.parquet",
+        "qt_phenos": "qt_phenos.tsv",
+        "bin_sums_mt": "bin_sums.mt",                            # binary: T, M1, M2, M3 per gene x trait x weight
+        "bin_sums": "bin_sums.parquet",
+        "bin_phenos": "bin_phenos.tsv",
+        "qt_genebass_gene": "qt_genebass_gene.parquet",          # Genebass pLoF and synonymous burden, quantitative
+        "bin_genebass_gene": "bin_genebass_gene.parquet",        # Genebass pLoF, missense|LC, synonymous, binary
+    }
+    assert name in files, f"Name has to be from {list(files)}"
+    return f"{WEIGHTED_BURDEN_ROOT}/burden/{'test/' if test else ''}{files[name]}"
+
+
+def get_weighted_burden_results_path(result_type: str, name: str):
+    assert result_type in ["figures", "tables"], "Name has to be from ['figures', 'tables']"
+    return f"{WEIGHTED_BURDEN_ROOT}/results/{result_type}/{name}"

@@ -8,6 +8,7 @@ One folder per analysis section, holding the runnable steps; shared code in `uti
 |---|---|
 | `scallion/` | the Scallion score: gene table, scoring, score tables, shuffled null, figures ([README](scallion/README.md)) |
 | `scallionML/` | the model that predicts the Scallion score from 16 variant effect predictors: training table, model search, mean-of-five fit, Genebass and all-missense scores, calibrated burden weights, figures ([README](scallionML/README.md)) |
+| `weighted_burden/` | missense burden tests in Genebass weighted by scallionML and other predictors: weights, burden (Dataproc), tables, figures ([README](weighted_burden/README.md)) |
 | `process_data/` | inputs of the sections, built from raw public sources: `merge_with_vsms.py` (variant tables merged with the variant effect predictors), `build_references.py` (gene IDs, GENCODE gene names, variant to protein residue) |
 | `utils/resources.py` | every path (`get_*_path()`) and constant |
 | `utils/scallion.py`, `utils/scallionml.py`, `utils/plotting.py`, `utils/io.py` | shared helpers, figure style, local or `gs://` file access |
@@ -31,7 +32,7 @@ are read in place. Set the environment variable `RVAS_AOU_ROOT` to use another b
                    gene_symbol_to_ensg.tsv, gencode_v29_genes.parquet, protein_bridge.parquet
   scallion/        gene_table/  runs/{analysis_name}/  tables/  shuffled_null/  results/
   scallionML/      inputs/  model/  cv/  predictions/  results/{tables,figures}/
-  weighted_burden/ (later)
+  weighted_burden/ weights/  burden/  results/{tables,figures}/  archive_20261201/
 ```
 
 ## Environment
