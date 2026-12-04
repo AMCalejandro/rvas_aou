@@ -45,6 +45,7 @@ hail = "==0.2.134"
 gnomad = "==0.8.2"
 gcsfs = ">=2023.1.0"
 pyarrow = ">=14.0.0,<26"       # 26 needs numpy 2, hail needs numpy 1
+tqdm = ">=4.0"                 # axaou/run_saige.py; not a dependency of hail
 
 [environments]
 hail = { features = ["hail"], no-default-feature = true }

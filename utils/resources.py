@@ -7,6 +7,9 @@ PROCESSED_ROOT = f"{ROOT}/processed"          # written by process_data/
 SCALLION_ROOT = f"{ROOT}/scallion"
 SCALLIONML_ROOT = f"{ROOT}/scallionML"
 WEIGHTED_BURDEN_ROOT = f"{ROOT}/weighted_burden"
+AXAOU_ROOT = f"{ROOT}/axaou"                  # report tables and figures of the All of Us runs
+# hand-curated input tables kept in the repository (external/ at its top), not in the bucket
+CURATED_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "external")
 TMP_BUCKET = "gs://aou_tmp"
 LOCAL_CACHE = "data"                      # git-ignored; copies of the many small per-gene run files
 
@@ -258,3 +261,50 @@ def get_weighted_burden_run_path(name: str, test: bool = False):
 def get_weighted_burden_results_path(result_type: str, name: str):
     assert result_type in ["figures", "tables"], "Name has to be from ['figures', 'tables']"
     return f"{WEIGHTED_BURDEN_ROOT}/results/{result_type}/{name}"
+
+
+##################### AXAOU (All of Us) #####################
+# The All of Us pipeline reads and writes outside ROOT: its own analysis bucket and the production bucket.
+AXAOU_ANALYSIS_BUCKET = "gs://aou_amc_analyses"                  # gene maps, group files, SAIGE results
+AXAOU_PRODUCTION_BUCKET = "gs://aou_analysis/v8"                 # production results, null models, pgen (read)
+AXAOU_ANCESTRIES = ["AFR", "AMR", "EAS", "EUR", "MID", "SAS"]
+AXAOU_GENE_MAP_SOURCES = {"gnomad_context", "brava"}
+
+
+def get_curated_path(name: str):
+    """Hand-curated input tables kept in the repository under external/ (each folder has a README)."""
+    files = {
+        "axaou_phenotypes": "axaou/axa_300_phenotypes.tsv",          # the 300 phenotypes and their categories
+        "axaou_null_phenotypes": "axaou/null_phenotypes.txt",        # the 24 simulated null phenotypes
+        "axaou_run_matrix": "axaou/axa_300_run_matrix.tsv",          # phenotype x ancestry cells submitted
+    }
+    assert name in files, f"Name has to be from {list(files)}"
+    return os.path.join(CURATED_ROOT, files[name])
+
+
+def get_axaou_gene_map_path(ancestry: str, source: str = "gnomad_context", processed: bool = True, tag: str = None):
+    """Gene map of one ancestry (create_annot.py); tag: a copy of the processed map with extra weight fields (create_annot.py --add-weights), e.g. 'scallionML'."""
+    assert source in AXAOU_GENE_MAP_SOURCES, f"Source has to be from {sorted(AXAOU_GENE_MAP_SOURCES)}"
+    name = f"aou_{ancestry.upper()}_gene_map{'_processed' if processed else ''}_v8{f'_{tag}' if tag else ''}.ht"
+    return f"{AXAOU_ANALYSIS_BUCKET}/data/utils/gene_map/{source}/{name}"
+
+
+def get_axaou_ht_results_path(subdir: str, source: str = "gnomad_context"):
+    """Loaded gene results of one test, e.g. subdir 'flexRV_native/SCALLIONML_PCT' (run_saige.py)."""
+    return f"{AXAOU_ANALYSIS_BUCKET}/results/ht_results/{source}/{subdir}"
+
+
+def get_axaou_discovery_cache_path(name: str):
+    """Cache of the discovery reports of a test, e.g. 'flexRV_native_SCALLIONML_PCT' (run_saige.py --run-discovery)."""
+    return f"{AXAOU_ANALYSIS_BUCKET}/results/discovery_cache/{name}"
+
+
+def get_axaou_report_path(phenotype_set: str, name: str):
+    """Discovery report folders of one phenotype set (inputs of build_tables.py, figures.py)."""
+    assert phenotype_set in ["s300"], "Name has to be from ['s300']"
+    return f"{AXAOU_ROOT}/reports/{phenotype_set}/{name}"
+
+
+def get_axaou_results_path(result_type: str, name: str):
+    assert result_type in ["figures", "tables"], "Name has to be from ['figures', 'tables']"
+    return f"{AXAOU_ROOT}/results/{result_type}/{name}"

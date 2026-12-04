@@ -18,8 +18,6 @@ OTHER_CSQS = ["mature_miRNA_variant", "5_prime_UTR_variant",
               "regulatory_region_variant", "feature_truncation", "intergenic_variant"]
 
 # Unused: protein_altering_variant, incomplete_terminal_codon_variant, coding_sequence_variant
-# TODO: question, what to do with: "splice_region_variant"
-# TODO: question, "missense-damaging" vs "damaging_missense"
 
 
 def annotation_case_builder(ht, annot_type, 
@@ -70,20 +68,6 @@ def annotation_case_builder(ht, annot_type,
                 .when(hl.set(OTHER_CSQS).contains(consequences), 'non_coding') )
     
     return case.or_missing()
-
-def annotation_case_builder_ukb_legacy(worst_csq_by_gene_canonical_expr):
-    return (hl.case(missing_false=True)
-            .when(worst_csq_by_gene_canonical_expr.lof == 'HC', 'pLoF')
-            .when(worst_csq_by_gene_canonical_expr.lof == 'LC', 'LC')
-            .when((worst_csq_by_gene_canonical_expr.most_severe_consequence == 'missense_variant') |
-                  (worst_csq_by_gene_canonical_expr.most_severe_consequence == 'inframe_insertion') |
-                  (worst_csq_by_gene_canonical_expr.most_severe_consequence == 'inframe_deletion'), 'missense')
-            # TODO: add stop/start lost
-            .when(worst_csq_by_gene_canonical_expr.most_severe_consequence == 'synonymous_variant', 'synonymous')
-            .or_missing())
-
-
-
 
 
 def create_gene_map_ht(snpindel_ht, annot_type, freq_field=None, check_gene_contigs=False,
@@ -166,61 +150,6 @@ def create_gene_map_ht(snpindel_ht, annot_type, freq_field=None, check_gene_cont
     return gene_map_ht
 
 
-def tmp_annotation_case_builder(worst_csq_by_gene_canonical_expr, use_loftee: bool = True, use_polyphen_and_sift: bool = False,
-                            strict_definitions: bool = False):
-    case = hl.case(missing_false=True)
-    if use_loftee:
-        case = (case
-                .when(worst_csq_by_gene_canonical_expr.lof == 'HC', 'pLoF')
-                .when(worst_csq_by_gene_canonical_expr.lof == 'LC', 'LC'))
-    else:
-        case = case.when(hl.set(PLOF_CSQS).contains(worst_csq_by_gene_canonical_expr), 'pLoF')
-    if use_polyphen_and_sift:
-        case = (case
-                .when(missense.contains(mt.vep.worst_csq_for_variant_canonical.most_severe_consequence) &
-                      (mt.vep.worst_csq_for_variant_canonical.polyphen_prediction == "probably_damaging") &
-                      (mt.vep.worst_csq_for_variant_canonical.sift_prediction == "deleterious"), "damaging_missense")
-                .when(missense.contains(mt.vep.worst_csq_for_variant_canonical.most_severe_consequence), "other_missense"))
-    else:
-        if strict_definitions:
-            case = case.when(worst_csq_by_gene_canonical_expr.most_severe_consequence == 'missense_variant', 'missense')
-        else:
-            case = case.when(hl.set(MISSENSE_CSQS).contains(worst_csq_by_gene_canonical_expr), 'missense')
-    if strict_definitions:
-        case = case.when(worst_csq_by_gene_canonical_expr.most_severe_consequence == 'synonymous_variant', 'synonymous')
-    else:
-        case = case.when(hl.set(SYNONYMOUS_CSQS).contains(worst_csq_by_gene_canonical_expr), 'synonymous')
-    case = case.when(hl.set(OTHER_CSQS).contains(worst_csq_by_gene_canonical_expr), 'non-coding')
-    return case.or_missing()
-
-
-def create_tmp_gene_map_ht(ht, check_gene_contigs=False, freq_field=None):
-    if freq_field is not None:
-        ht = ht.annotate(_af=freq_field)
-    ht = ht.annotate(gene_id = ht['gene_id'],
-                     gene_symbol = ht['gene_symbol'])
-    ht = ht.filter(ht.gene_id.startswith('ENSG'))
-    ht = ht.annotate(
-        variant_id=ht.locus.contig + ':' + hl.str(ht.locus.position) + ':' + ht.alleles[0] + ':' + ht.alleles[1],
-        annotation=tmp_annotation_case_builder(ht['consequence'][0], use_loftee=False)
-    )
-    if check_gene_contigs:
-        gene_contigs = ht.group_by('gene_id', 'gene_symbol').aggregate(
-            contigs=hl.agg.collect_as_set(ht.locus.contig)
-        )
-        assert gene_contigs.all(hl.len(gene_contigs.contigs) == 1)
-
-    collect_field = (ht.variant_id, ht._af) if freq_field is not None else ht.variant_id
-    gene_map_ht = ht.group_by('gene_id', 'gene_symbol').partition_hint(100).aggregate(
-        interval=hl.interval(
-            start=hl.locus(hl.agg.take(ht.locus.contig, 1)[0], hl.agg.min(ht.locus.position)),
-            end=hl.locus(hl.agg.take(ht.locus.contig, 1)[0], hl.agg.max(ht.locus.position))
-        ),
-        variants=hl.agg.group_by(ht.annotation, hl.array(hl.agg.collect_as_set(collect_field))),
-    )
-    return gene_map_ht
-
-
 def post_process_gene_map_ht(gene_ht, freq_cutoff, annot_type='brava'):
     print(f'Frequency cutoff: {freq_cutoff}')
     if annot_type == 'brava':
@@ -242,7 +171,6 @@ def post_process_gene_map_ht(gene_ht, freq_cutoff, annot_type='brava'):
     
     variants = common_variants.map(lambda x: (gene_ht.annotation, True, [x])).append((gene_ht.annotation, False, rare_variants))
     gene_ht = gene_ht.select('interval', variants=variants).explode('variants')
-    # gene_ht = gene_ht.transmute(annotation=gene_ht.variants[0], common_variant=gene_ht.variants[1], variants=hl.sorted(gene_ht.variants[2].map(lambda x: x[0])))
     sorted_data = hl.sorted(gene_ht.variants[2], key=lambda x: x[0])
     gene_ht = gene_ht.transmute(
         annotation=gene_ht.variants[0], 
@@ -250,9 +178,6 @@ def post_process_gene_map_ht(gene_ht, freq_cutoff, annot_type='brava'):
         variants=sorted_data.map(lambda x: x[0]),
         AF=sorted_data.map(lambda x: x[1]),
         preds_missense=sorted_data.map(lambda x: x[2]))
-    # gene_ht = gene_ht.annotate(
-    #     weights=hl.flatmap(lambda outer_array: outer_array, gene_ht.weights)
-    # )
     gene_ht = gene_ht.filter(~gene_ht.common_variant)
     print(gene_ht.aggregate(hl.agg.counter(gene_ht.common_variant)))
     gene_ht = gene_ht.filter(hl.len(gene_ht.variants) > 0)
