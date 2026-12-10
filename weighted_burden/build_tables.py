@@ -8,14 +8,17 @@ import pyarrow.dataset as ds
 from scipy import special
 from scipy.stats import chi2, norm
 
-from scallionML.predict import gene_aliases
+from scallionML.predict import gene_aliases, read_score_model
 from utils.io import open_file
 from utils.resources import (
+    ROOT,
+    get_scallionml_candidate_root,
     get_scallionml_prediction_path,
+    get_weighted_burden_model_selection_path,
     get_weighted_burden_results_path,
     get_weighted_burden_run_path,
 )
-from utils.scallionml import load_training_table
+from utils.scallionml import SELECTABLE, load_training_table, pick_winner, ratio_sq
 
 SIG, N_BOOT = 2.5e-6, 2000
 SEED_MAIN = 20261119              # quantitative tables of the main weights
@@ -41,6 +44,14 @@ STEEP = {"gr": "exome-wide rank", "gp2": "exome-wide rank, power 2", "gp4": "exo
          "gp8": "exome-wide rank, power 8", "cv": "ClinVar curve on the exome-wide rank",
          "pc": "Scallion curve on the within-gene percentile", "pp4": "within-gene percentile, power 4"}
 FAMILIES = {"threshold": MASKS, "steep": STEEP}
+RAW = ["AM__raw", "AM_noimp__raw", "AM__gr"]        # raw AlphaMissense score as the weight; AM__gr: same order, flat
+RAW_CONTRASTS = ([("AM__raw", c) for c in ["AM__gc", "AM__pg", "AM__gr", "scallionML__gc", "scallionML__pg",
+                                            "genebass_baseline", "AM_noimp__pg"]]
+                 + [("scallionML__gc", "AM__raw"), ("scallionML__pg", "AM__raw"), ("AM_noimp__raw", "AM_noimp__pg"),
+                    ("AM_noimp__raw", "AM__raw"), ("AM__gc", "AM__pg"), ("scallionML__gc", "AM__gc")])
+RAW_HIT_PAIRS = ([("AM__raw", c) for c in ["AM__gc", "AM__pg", "AM__gr", "scallionML__gc", "scallionML__pg",
+                                            "genebass_baseline"]]
+                 + [("AM_noimp__raw", "AM_noimp__pg"), ("AM_noimp__raw", "AM__raw"), ("scallionML__gc", "AM__gc")])
 PG_SHUF = [f"perm__pg__s{i}" for i in range(1, 6)]
 SML_GC_SHUF = [f"scallionML__gc__perm{i}" for i in range(1, 4)]
 AM_GC_SHUF = [f"AM__gc__perm{i}" for i in range(1, 4)]
@@ -51,10 +62,10 @@ NAMES = {
     "genebass_baseline": "Unweighted", "shuf_pg": "Shuffled percentile",
     "shuf_sml_gc": "Shuffled calibrated (scallionML)", "shuf_AM_gc": "Shuffled calibrated (AlphaMissense)",
     "AM_noimp__pg": "AlphaMissense, percentile, not imputed", "AM_noimp__gc": "AlphaMissense, calibrated, not imputed",
-    "scallionML_s0__pg": "scallionML, one fit, percentile", "scallionML_s0__gc": "scallionML, one fit, calibrated",
     "production__pg": "scallionML, production model (in sample for training genes), percentile",
     "production__gc": "scallionML, production model (in sample for training genes), calibrated",
     "syn": "Synonymous burden (control)",
+    "AM__raw": "AlphaMissense, raw score", "AM_noimp__raw": "AlphaMissense, raw score, not imputed",
     **{f"{c}__{k}": f"{n}, {d}" for c, n in SCORES.items() for k, d in {**MASKS, **STEEP}.items()},
 }
 
@@ -63,7 +74,7 @@ QT_COMMON = (["AM__pg", "scallionML__pg", "rank_mean__pg", "AM__gc", "scallionML
              + PG_SHUF + SML_GC_SHUF + AM_GC_SHUF)      # a test is used when every one of these has a z
 QT_SINGLE = ["AM__pg", "scallionML__pg", "rank_mean__pg", "AM__gc", "scallionML__gc", "rank_mean__gc",
              "genebass_baseline", "AM_noimp__pg", "AM_noimp__gc"]
-QT_VERSIONS = ["scallionML_s0__pg", "scallionML_s0__gc", "production__pg", "production__gc"]
+QT_VERSIONS = ["production__pg", "production__gc"]
 QT_SHUF = {"shuf_pg": PG_SHUF, "shuf_sml_gc": SML_GC_SHUF, "shuf_AM_gc": AM_GC_SHUF}
 QT_CONTRASTS = [(c, "AM__pg") for c in ["scallionML__pg", "rank_mean__pg", "AM__gc", "scallionML__gc",
                                         "rank_mean__gc", "genebass_baseline", "shuf_pg", "AM_noimp__pg"]] + [
@@ -75,23 +86,18 @@ QT_CONTRASTS = [(c, "AM__pg") for c in ["scallionML__pg", "rank_mean__pg", "AM__
     ("scallionML__pg", "shuf_pg"), ("scallionML__gc", "shuf_sml_gc"), ("AM__gc", "shuf_AM_gc"),
     ("genebass_baseline", "shuf_pg")]
 QT_VERSION_CONTRASTS = [
-    ("scallionML__pg", "scallionML_s0__pg"), ("scallionML__gc", "scallionML_s0__gc"),
     ("production__pg", "scallionML__pg"), ("production__gc", "scallionML__gc"),
-    ("scallionML_s0__pg", "AM__pg"), ("scallionML_s0__gc", "AM__gc"), ("scallionML_s0__gc", "AM__pg"),
-    ("scallionML_s0__pg", "rank_mean__pg"), ("scallionML_s0__gc", "rank_mean__gc"),
-    ("scallionML_s0__pg", "AM_noimp__pg"), ("scallionML_s0__gc", "AM_noimp__gc"),
     ("production__pg", "AM__pg"), ("production__gc", "AM__gc"), ("production__gc", "AM__pg")]
 QT_HIT_PAIRS = [("scallionML__pg", "AM__pg"), ("scallionML__gc", "AM__pg"), ("scallionML__gc", "AM__gc"),
                 ("scallionML__gc", "rank_mean__gc"), ("AM__gc", "AM__pg"), ("AM__pg", "genebass_baseline"),
                 ("AM__pg", "AM_noimp__pg"), ("AM__gc", "AM_noimp__gc"), ("rank_mean__gc", "AM__gc")]
 THRESH = (1e-4, SIG)
 
-BIN_WEIGHTS = ["scallionML__pg", "scallionML__gc", "scallionML_s0__pg", "scallionML_s0__gc", "rank_mean__pg",
+BIN_WEIGHTS = ["scallionML__pg", "scallionML__gc", "rank_mean__pg",
                "rank_mean__gc", "AM__pg", "AM__gc", "AM_noimp__pg", "AM_noimp__gc", "production__pg", "production__gc",
                "perm__pg__s1", "perm__pg__s2", "scallionML__gc__perm1", "AM__gc__perm1", "genebass_baseline"]
 BIN_SINGLE = ["AM__pg", "scallionML__pg", "rank_mean__pg", "AM__gc", "scallionML__gc", "rank_mean__gc",
-              "genebass_baseline", "AM_noimp__pg", "AM_noimp__gc", "scallionML_s0__pg", "scallionML_s0__gc",
-              "production__pg", "production__gc"]
+              "genebass_baseline", "AM_noimp__pg", "AM_noimp__gc", "production__pg", "production__gc"]
 BIN_CONTRASTS = [(c, "AM__pg") for c in ["scallionML__pg", "rank_mean__pg", "AM__gc", "scallionML__gc",
                                          "rank_mean__gc", "genebass_baseline", "shuf_pg"]] + [
     ("scallionML__pg", "rank_mean__pg"), ("scallionML__gc", "AM__gc"), ("scallionML__gc", "rank_mean__gc"),
@@ -100,11 +106,10 @@ BIN_CONTRASTS = [(c, "AM__pg") for c in ["scallionML__pg", "rank_mean__pg", "AM_
     ("scallionML__pg", "shuf_pg"), ("scallionML__gc", "shuf_sml_gc"), ("AM__gc", "shuf_AM_gc"),
     ("genebass_baseline", "shuf_pg"),
     ("AM__pg", "AM_noimp__pg"), ("AM__gc", "AM_noimp__gc"), ("scallionML__pg", "AM_noimp__pg"),
-    ("scallionML__gc", "AM_noimp__gc"), ("scallionML__pg", "scallionML_s0__pg"), ("scallionML__gc", "scallionML_s0__gc"),
-    ("scallionML_s0__pg", "AM__pg"), ("scallionML_s0__gc", "AM__gc"), ("production__pg", "scallionML__pg"),
+    ("scallionML__gc", "AM_noimp__gc"), ("production__pg", "scallionML__pg"),
     ("production__gc", "scallionML__gc"), ("production__pg", "AM__pg"), ("production__gc", "AM__gc")]
 BIN_HIT_COLS = ["AM__pg", "scallionML__pg", "rank_mean__pg", "AM__gc", "scallionML__gc", "rank_mean__gc",
-                "genebass_baseline", "AM_noimp__pg", "AM_noimp__gc", "scallionML_s0__gc", "production__gc"]
+                "genebass_baseline", "AM_noimp__pg", "AM_noimp__gc", "production__gc"]
 BIN_HIT_PAIRS = [("scallionML__pg", "AM__pg"), ("scallionML__gc", "AM__pg"), ("scallionML__gc", "AM__gc"),
                  ("scallionML__gc", "rank_mean__gc"), ("AM__gc", "AM__pg"), ("AM__pg", "genebass_baseline"),
                  ("AM__pg", "AM_noimp__pg"), ("rank_mean__gc", "AM__gc")]
@@ -134,6 +139,13 @@ def write_json(obj, name):
 # ---------------------------------------------------------------------------
 # loaders: the burden tables, keyed by integer codes of genes and traits
 # ---------------------------------------------------------------------------
+def run_path(name, test=False, root=None):
+    """An output of burden.py under ROOT, or at the same place under another root (a candidate of the model
+    selection)."""
+    p = get_weighted_burden_run_path(name, test)
+    return p if root is None else root.rstrip("/") + p[len(ROOT):]
+
+
 def dataset(path):
     fs, p = fsspec.core.url_to_fs(path)
     return ds.dataset(p, filesystem=fs, format="parquet")
@@ -190,9 +202,9 @@ def gamma3_p(T, M1, M2, M3, pi, ac_sum):
     return np.minimum(1.0, 2 * np.minimum(upper, lower))
 
 
-def load_qt(cols, test=False):
+def load_qt(cols, test=False, root=None):
     """z of the given weights for every quantitative test; custom phenotypes dropped."""
-    path = get_weighted_burden_run_path("qt_burden", test)
+    path = run_path("qt_burden", test, root)
     gc_, pc_, parts, n_custom, n_rows = Coder(), Coder(), [], 0, 0
     for d in batches(path, ["gene"] + QT_KEY + [f"z_{c}" for c in cols]):
         n_rows += len(d)
@@ -207,11 +219,11 @@ def load_qt(cols, test=False):
     return g, p, Z, gc_, pc_
 
 
-def load_bin(cols, masks=(), test=False):
+def load_bin(cols, masks=(), test=False, root=None):
     """z of the given weights for every binary test with at least E_MIN expected case alleles: P from the count
     sums (gamma3_p), signed by T - pi M1. A mask is tested only with E_MIN expected case alleles of its own."""
-    path = get_weighted_burden_run_path("bin_sums", test)
-    with open_file(get_weighted_burden_run_path("bin_phenos", test)) as f:
+    path = run_path("bin_sums", test, root)
+    with open_file(run_path("bin_phenos", test, root)) as f:
         ph = pd.read_csv(f, sep="\t", dtype={c: str for c in BIN_KEY})
     ph["pheno"] = key_of(ph, BIN_KEY)
     assert ph.pheno.is_unique
@@ -249,10 +261,10 @@ def load_bin(cols, masks=(), test=False):
     return g, p, Z, gc_, pc_
 
 
-def join_gene(kind, g, p, gc_, pc_, test=False):
+def join_gene(kind, g, p, gc_, pc_, test=False, root=None):
     """Genebass pLoF and synonymous burden results per test (gene symbol x trait), through a dense table; a symbol x
     trait with more than one row is dropped."""
-    path = get_weighted_burden_run_path(f"{kind}_genebass_gene", test)
+    path = run_path(f"{kind}_genebass_gene", test, root)
     key = QT_KEY if kind == "qt" else BIN_KEY
     shape = (len(gc_.d), len(pc_.d))
     out = {}
@@ -306,7 +318,7 @@ def contrast_row(xa, xb, wt):
 
 
 # ---------------------------------------------------------------------------
-# quantitative traits, main weights (Fig 5, Extended Data Fig 5, model versions)
+# quantitative traits, main weights (Fig 4, Extended Data Fig 8, model versions)
 # ---------------------------------------------------------------------------
 def qt_main_signal(code, ng, is_train, Zc, gb, refgene, ref, common):
     """Signed burden signal per stratum, gene set and weight; contrasts between weights."""
@@ -511,7 +523,7 @@ def qt_main_tables(test):
 
 
 # ---------------------------------------------------------------------------
-# binary traits, main weights (Supplementary Fig 1)
+# binary traits, main weights (Supplementary Fig 3)
 # ---------------------------------------------------------------------------
 def bin_main_tables(test):
     code, pcode, Z, gc_, pc_ = load_bin(BIN_WEIGHTS, test=test)
@@ -629,7 +641,7 @@ def bin_main_tables(test):
 
 
 # ---------------------------------------------------------------------------
-# threshold masks and steep weights (Fig 5e, Extended Data Fig 6, Supplementary Tables)
+# threshold masks and steep weights (Fig 4c-d, Extended Data Fig 9, Supplementary Tables)
 # ---------------------------------------------------------------------------
 def max_t(D, obs):
     """D: resamples x K, obs: K. Joint 95% limits and single-step adjusted P from the maximum |t|."""
@@ -696,8 +708,8 @@ def family_tables(family, kind, test):
     on the same tests (those with a z for every reference weight). A mask without a variant for a pair has no z:
     signal 0, no association. pLoF support of an association: sup05 (sup001) = pLoF burden P < 0.05 (1e-3) in the
     same direction. Steep weights, quantitative: also the joint intervals over the nine weights and the trend."""
-    kinds = FAMILIES[family]
-    masks = [f"{c}__{k}" for k in kinds for c in SCORES]
+    kinds = FAMILIES.get(family, {})
+    masks = RAW if family == "raw" else [f"{c}__{k}" for k in kinds for c in SCORES]
     cols = FAMILY_REF + masks
     if kind == "qt":
         code, pcode, Z, gc_, pc_ = load_qt(cols, test)
@@ -742,6 +754,8 @@ def family_tables(family, kind, test):
                  + [(f"{c}__{k}", f"{c}__{t}") for c in SCORES for k in kinds for t in ("pg", "gc")]
                  + [(f"scallionML__{k}", f"AM__{t}") for k in kinds for t in ("pg", "gc")]
                  + [(f"{c}__{k}", "genebass_baseline") for c in SCORES for k in kinds])
+    if family == "raw":
+        contrasts = RAW_CONTRASTS
     joint = family == "steep" and kind == "qt"
     rng = np.random.default_rng(SEED_EVAL)
     levels, cons, jrows, trend, keep = [], [], [], [], {}
@@ -795,6 +809,8 @@ def family_tables(family, kind, test):
                  + [(f"scallionML__{k}", f"AM__{k}") for k in kinds] + [(f"scallionML__{k}", f"rank_mean__{k}") for k in kinds]
                  + [(f"{c}__{k}", f"{c}__pg") for c in SCORES for k in kinds]
                  + [(f"scallionML__{k}", "AM__pg") for k in kinds] + [(f"scallionML__{k}", "AM__gc") for k in kinds])
+    if family == "raw":
+        hit_pairs = RAW_HIT_PAIRS
     rows, diffs = [], []
     for t in THRESH:
         G = {}
@@ -955,6 +971,251 @@ def supplementary_table3():
              "supplementary_table3d_trend.tsv")
 
 
+# ---------------------------------------------------------------------------
+# Model selection, stage 2: the candidates' burden signal on the same tests (read by scallionML/train.py --select)
+# ---------------------------------------------------------------------------
+SEL_SEED = 20261207
+SEL_CANDIDATES = list(SELECTABLE)                       # the monotone families; free_xgb is a comparison
+SEL_COMPARISON = "free_xgb"
+SEL_MODELS = SEL_CANDIDATES + [SEL_COMPARISON]
+SEL_WEIGHTS = ["scallionML__gc", "scallionML__pg"]      # the columns taken from each candidate root
+SEL_REFS = ["AM__gc", "AM__pg", "rank_mean__gc"]
+SEL_STRATA = ["nominal", "reference"]
+SEL_RULE = ("qt", "nominal", "gc")                      # trait type, stratum, weight that decide
+SEL_REFERENCE = SEL_CANDIDATES[0]   # root the reference weights, tests and pLoF results are read from
+# AlphaMissense weights are the same in every root; the z of separate burden runs of quantitative traits differ by
+# the estimated residual variance (|z| up to about 7e-4); binary sums are exact
+SEL_Z_TOL = 1e-3
+
+
+def selection_tests_key(gc_, pc_, g, p, ref=None):
+    """One int64 per test (gene x trait), in the codes of the reference coders ref = (gene coder, trait coder);
+    a negative number, unique and matching nothing, where the gene or trait is unknown to them."""
+    if ref is None:
+        return pd.Index(g.astype(np.int64) * 10_000_000 + p)
+    gmap = pd.Index(ref[0].names()).get_indexer(gc_.names())[g]
+    pmap = pd.Index(ref[1].names()).get_indexer(pc_.names())[p]
+    k = np.where((gmap >= 0) & (pmap >= 0), gmap.astype(np.int64) * 10_000_000 + pmap, -np.arange(1, len(g) + 1))
+    return pd.Index(k)
+
+
+def selection_models():
+    """Model, setting and seed of the Genebass scores of each candidate root (predict.py --genebass --model); stops
+    when one is missing, belongs to another family or another seed."""
+    out = {}
+    for m in SEL_MODELS:
+        root = get_scallionml_candidate_root(m)
+        info = read_score_model(root)
+        if info is None:
+            raise SystemExit(f"{root}: no Genebass model file; run scallionML.predict --genebass --model {m}")
+        if info["model"] != m or info["seed"] != 0:
+            raise SystemExit(f"{root}: scores of {info['model']} seed {info['seed']}, expected {m} seed 0")
+        out[m] = info
+        print(f"{m}: {info['params']} ({info['library']} {info['library_version']})")
+    return out
+
+
+def selection_pergene(kind):
+    """Per-gene signal of every candidate and reference weight on the same tests, per stratum: z / sqrt(lambda) x
+    sign of the pLoF effect, mean over the gene's pairs. A test is used when every column has a z. Every candidate
+    root must hold the same tests and the same AlphaMissense z as the reference root."""
+    load = load_qt if kind == "qt" else load_bin
+    roots = {m: get_scallionml_candidate_root(m) for m in SEL_MODELS}
+    base_cols = QT_COMMON if kind == "qt" else BIN_SINGLE + [c for c in BIN_WEIGHTS if "perm" in c]
+    base_cols = list(dict.fromkeys(base_cols + SEL_REFS))
+    code, pcode, Z, gc_, pc_ = load(base_cols, root=roots[SEL_REFERENCE])
+    Zc = {c: Z[:, j].astype(float) for j, c in enumerate(base_cols)}
+    del Z
+    key = selection_tests_key(gc_, pc_, code, pcode)
+    assert key.is_unique
+    for m, root in roots.items():
+        if m == SEL_REFERENCE:
+            for c in SEL_WEIGHTS:
+                Zc[c.replace("scallionML", m)] = Zc[c]
+            continue
+        g2, p2, Z2, gc2, pc2 = load(SEL_WEIGHTS + ["AM__gc"], root=root)
+        k2 = selection_tests_key(gc2, pc2, g2, p2, ref=(gc_, pc_))
+        assert k2.is_unique
+        pos = k2.get_indexer(key)
+        if len(k2) != len(key) or (pos < 0).any():
+            raise SystemExit(f"{root}: {len(k2):,} tests, {int((pos >= 0).sum()):,} of the {len(key):,} tests of "
+                             f"{roots[SEL_REFERENCE]} matched; the candidate roots must hold the same tests")
+        am = Z2[pos, len(SEL_WEIGHTS)].astype(float)
+        fin, fin0 = np.isfinite(am), np.isfinite(Zc["AM__gc"])
+        diff = float(np.max(np.abs(am[fin] - Zc["AM__gc"][fin]))) if fin.any() else 0.0
+        print(f"{m}: all {len(key):,} tests matched; AM__gc z max |diff| from {SEL_REFERENCE} {diff:.1e}", flush=True)
+        if (fin != fin0).any() or diff > SEL_Z_TOL:
+            raise SystemExit(f"{root}: AM__gc z differ from {roots[SEL_REFERENCE]} (max |diff| {diff:.2e}, finite in "
+                             f"one only {int((fin != fin0).sum()):,}); the candidate roots must share their weights")
+        for j, c in enumerate(SEL_WEIGHTS):
+            Zc[c.replace("scallionML", m)] = Z2[pos, j].astype(float)
+        del Z2, g2, p2, k2
+    gb = join_gene(kind, code, pcode, gc_, pc_, root=roots[SEL_REFERENCE])
+    genes = gc_.names()
+    ng = len(genes)
+    is_train = np.isin(genes, list(training_genes()))
+    p = gb["plof_p"]
+    ref = np.isfinite(p) & (p < SIG)
+    is_refgene = np.zeros(ng, bool)
+    is_refgene[np.unique(code[ref])] = True
+    refgene = is_refgene[code]
+    sign = np.sign(gb["plof_beta"])
+    sign[~np.isfinite(sign)] = 0
+    model_cols = [c.replace("scallionML", m) for m in SEL_MODELS for c in SEL_WEIGHTS]
+    common = np.all([np.isfinite(Zc[c]) for c in base_cols + model_cols], axis=0)
+    base = common & np.isfinite(p) & (sign != 0)
+    print(f"{kind}: tests {len(code):,}; finite in every weight and a pLoF sign {base.sum():,}", flush=True)
+
+    cols = SEL_REFS + model_cols
+    v = {}
+    for c in cols:
+        lam = float(np.median(Zc[c][common & ~refgene] ** 2) / CHI2_MED)
+        v[c] = Zc[c] / np.sqrt(lam) * sign
+        print(f"  lambda {c}: {lam:.4f}")
+    out = []
+    for sname in SEL_STRATA:
+        lo, hi, is_ref, nonref = STRATA[sname]
+        msk = base & (ref if is_ref else (p >= lo) & (p < hi))
+        if nonref:
+            msk &= ~refgene
+        d = pd.DataFrame({c: per_gene(code, ng, v[c], msk) for c in cols})
+        d.insert(0, "n_tests", np.bincount(code[msk], minlength=ng))
+        d.insert(0, "training", is_train)
+        d.insert(0, "gene", genes)
+        d.insert(0, "stratum", sname)
+        d.insert(0, "kind", kind)
+        d = d[np.isfinite(d[cols[0]])]
+        print(f"  {sname}: {len(d):,} genes; mean signal " +
+              ", ".join(f"{c} {d[c].mean():.4f}" for c in cols if c.endswith("__gc")), flush=True)
+        out.append(d)
+    out = pd.concat(out, ignore_index=True)
+    with open_file(get_weighted_burden_model_selection_path(f"pergene_{kind}"), "wb") as f:
+        out.to_csv(f, sep="\t", index=False, compression="gzip")
+    return out
+
+
+def held_out(d, t, n_split, rng):
+    """Random 50/50 gene splits: the candidate picked on half A (pick_winner of ratio_sq against AlphaMissense),
+    its ratios measured on half B (no winner's curse), and every candidate on half B."""
+    X = {m: d[f"{m}__{t}"].to_numpy() for m in SEL_MODELS}
+    R = {"AM": d[f"AM__{t}"].to_numpy(), SEL_COMPARISON: X[SEL_COMPARISON]}
+    if t == "gc":
+        R["rank_mean"] = d["rank_mean__gc"].to_numpy()
+    n = len(d)
+    rows = []
+    for i in range(n_split):
+        a = np.zeros(n, bool)
+        a[rng.choice(n, n // 2, replace=False)] = True
+        score = {m: ratio_sq(X[m][a], R["AM"][a]) for m in SEL_CANDIDATES}
+        pick = pick_winner(score)
+        row = {"split": i, "pick": pick, "pick_ratio_A": score[pick]}
+        for k, r in R.items():
+            row[f"B_vs_{k}"] = ratio_sq(X[pick][~a], r[~a])
+        for m in SEL_CANDIDATES:
+            row[f"B_{m}_vs_AM"] = ratio_sq(X[m][~a], R["AM"][~a])
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def pct3(x):
+    """Median, 2.5% and 97.5% percentiles; NaN when empty."""
+    if len(x) == 0:
+        return np.nan, np.nan, np.nan
+    lo, med, hi = np.percentile(x, [2.5, 50, 97.5])
+    return med, lo, hi
+
+
+def selection_tables(tabs, params, n_split):
+    """The tables of stage 2 from the per-gene signals (tabs: trait type -> table of selection_pergene; params:
+    model -> setting of its Genebass scores): contrasts on all genes, held-out summary, the splits, and the stage 2
+    table with the winner (pick_winner on the rows of SEL_RULE)."""
+    rng = np.random.default_rng(SEL_SEED)
+    summ, cons, splits = [], [], []
+    for kind, tab in tabs.items():
+        for sname in SEL_STRATA:
+            d = tab[tab.stratum == sname].reset_index(drop=True)
+            print(f"{kind} {sname}: {len(d):,} genes", flush=True)
+            # direct contrasts, all genes, one gene resampling for every pair
+            wt = boot_w(len(d), rng)
+            pairs = [(f"{m}__{t}", f"AM__{t}") for t in ("gc", "pg") for m in SEL_MODELS]
+            pairs += [(f"{m}__gc", "rank_mean__gc") for m in SEL_MODELS]
+            pairs += [(f"{SEL_COMPARISON}__{t}", f"{c}__{t}") for t in ("gc", "pg") for c in SEL_CANDIDATES]
+            pairs += [(f"{x}__{t}", f"{y}__{t}") for t in ("gc", "pg")
+                      for i, x in enumerate(SEL_CANDIDATES) for y in SEL_CANDIDATES[i + 1:]]
+            direct = {}
+            for a, b in pairs:
+                direct[(a, b)] = contrast_row(d[a].to_numpy(), d[b].to_numpy(), wt)
+                cons.append({"kind": kind, "stratum": sname, "a": a, "b": b, "n_genes": len(d), **direct[(a, b)]})
+            # held-out selection, __gc (deciding) and __pg (secondary)
+            for t in ("gc", "pg"):
+                h = held_out(d, t, n_split, rng)
+                for k, x in (("weight", t), ("stratum", sname), ("kind", kind)):
+                    h.insert(0, k, x)
+                splits.append(h)
+                share = h["pick"].value_counts(normalize=True)
+                ratios = {m: ratio_sq(d[f"{m}__{t}"].to_numpy(), d[f"AM__{t}"].to_numpy()) for m in SEL_MODELS}
+                best = pick_winner(ratios)
+                decides = (kind, sname, t) == SEL_RULE
+                for m in SEL_MODELS:
+                    c = direct[(f"{m}__{t}", f"AM__{t}")]
+                    is_cand = m in SEL_CANDIDATES
+                    med, lo, hi = pct3(h.loc[h["pick"] == m, "B_vs_AM"].to_numpy() if is_cand else [])
+                    summ.append({"weight": t, "kind": kind, "stratum": sname, "model": m,
+                                 "role": "candidate" if is_cand else "comparison", "decides": decides,
+                                 "n_genes": len(d), "ratio_vs_AM": ratios[m], "ratio_vs_AM_lo": c["ratio_sq_lo"],
+                                 "ratio_vs_AM_hi": c["ratio_sq_hi"],
+                                 "best_all_genes": (m == best) if is_cand else None,
+                                 "pick_share": float(share.get(m, 0.0)) if is_cand else np.nan,
+                                 "n_picked": int((h["pick"] == m).sum()) if is_cand else np.nan,
+                                 "heldout_vs_AM_med": med, "heldout_vs_AM_lo": lo, "heldout_vs_AM_hi": hi})
+                med, lo, hi = pct3(h["B_vs_AM"].to_numpy())
+                summ.append({"weight": t, "kind": kind, "stratum": sname, "model": "picked", "role": "procedure",
+                             "decides": decides, "n_genes": len(d), "ratio_vs_AM": np.nan, "ratio_vs_AM_lo": np.nan,
+                             "ratio_vs_AM_hi": np.nan, "best_all_genes": None, "pick_share": 1.0,
+                             "n_picked": len(h), "heldout_vs_AM_med": med, "heldout_vs_AM_lo": lo,
+                             "heldout_vs_AM_hi": hi})
+                fx = pct3(h[f"B_vs_{SEL_COMPARISON}"].to_numpy())
+                print(f"  {t}: all genes best {best} ({ratios[best]:.3f} vs AM); picks "
+                      + ", ".join(f"{m} {share.get(m, 0):.3f}" for m in SEL_CANDIDATES)
+                      + f"; picked on B vs AM {med:.3f} [{lo:.3f}, {hi:.3f}]; vs {SEL_COMPARISON} {fx[0]:.3f} "
+                      f"[{fx[1]:.3f}, {fx[2]:.3f}]" + ("   <- DECIDES" if decides else ""), flush=True)
+    summ = pd.DataFrame(summ)
+    rank = {"weight": {"gc": 0, "pg": 1}, "stratum": {k: i for i, k in enumerate(SEL_STRATA)},
+            "kind": {"qt": 0, "bin": 1}}
+    summ = summ.sort_values(["weight", "stratum", "kind"], key=lambda x: x.map(rank[x.name]), kind="stable")
+
+    # the stage 2 table: the rows of the rule, one per candidate, with the setting of its Genebass scores
+    sel = summ[(summ.kind == SEL_RULE[0]) & (summ.stratum == SEL_RULE[1]) & (summ.weight == SEL_RULE[2])
+               & summ.model.isin(SEL_MODELS)].copy()
+    winner = pick_winner(dict(zip(sel.model, sel.ratio_vs_AM)))
+    sel.insert(1, "selectable", sel.model.isin(SEL_CANDIDATES))
+    sel.insert(2, "params", [json.dumps(params[m]) for m in sel.model])
+    sel["winner"] = sel.model == winner
+    assert sel.loc[sel.winner, "best_all_genes"].item()
+    sel = sel.drop(columns=["role", "decides", "best_all_genes"])
+    sel = sel[["model"] + [c for c in sel.columns if c != "model"]]
+    return summ, pd.DataFrame(cons), pd.concat(splits), sel
+
+
+def model_selection(n_split):
+    """Stage 2 of the model selection. Each tuned model family at its stage 1 setting was scored on Genebass,
+    calibrated, weighted and burden-tested under its own root (get_scallionml_candidate_root). Winner: the monotone
+    family with the highest squared ratio of the signal of the exome-wide weight (__gc) against AlphaMissense,
+    quantitative traits, nominal stratum, all genes (pick_winner); free_xgb is a comparison only, binary traits are
+    reported. Because the burden selects, the gain of the pick is estimated on held-out genes (held_out)."""
+    info = selection_models()
+    tabs = {kind: selection_pergene(kind) for kind in ("qt", "bin")}
+    summ, cons, splits, sel = selection_tables(tabs, {m: info[m]["params"] for m in SEL_MODELS}, n_split)
+    for name, df in (("heldout", summ), ("contrasts", cons), ("selection", sel)):
+        with open_file(get_weighted_burden_model_selection_path(name), "w") as f:
+            df.to_csv(f, sep="\t", index=False)
+    with open_file(get_weighted_burden_model_selection_path("heldout_splits"), "wb") as f:
+        splits.to_csv(f, sep="\t", index=False, compression="gzip")
+    print(sel.drop(columns=["params"]).round(4).to_string(index=False))
+    winner = sel.loc[sel.winner, "model"].item()
+    print(f"winner ({', '.join(SEL_RULE)}): {winner}\n-> {get_weighted_burden_model_selection_path('selection')}")
+
+
 def main(args):
     if args.quantitative:
         print("\n=== quantitative traits, main weights ===", flush=True)
@@ -962,7 +1223,7 @@ def main(args):
     if args.binary:
         print("\n=== binary traits, main weights ===", flush=True)
         bin_main_tables(args.test)
-    for family in ("threshold", "steep"):
+    for family in ("threshold", "steep", "raw"):
         if getattr(args, family):
             for kind in ("qt", "bin"):
                 print(f"\n=== {family}, {KIND_NAME[kind]} traits ===", flush=True)
@@ -970,6 +1231,10 @@ def main(args):
     if args.supplementary:
         print("\n=== Supplementary Table 3 ===", flush=True)
         supplementary_table3()
+    if args.model_selection:
+        assert not args.test, "--model-selection reads the full burden runs of the candidate roots, not --test"
+        print("\n=== model selection, stage 2 ===", flush=True)
+        model_selection(args.n_split)
 
 
 if __name__ == "__main__":
@@ -981,6 +1246,12 @@ if __name__ == "__main__":
     parser.add_argument("--threshold", action="store_true", help="Threshold masks, both trait types")
     parser.add_argument("--steep", action="store_true",
                         help="Steep weights, both trait types; joint intervals and trend (quantitative)")
+    parser.add_argument("--raw", action="store_true",
+                        help="Raw AlphaMissense score as the weight, both trait types (needs AM__raw in the run)")
     parser.add_argument("--supplementary", action="store_true", help="Supplementary Table 3 (after --steep)")
+    parser.add_argument("--model-selection", action="store_true",
+                        help="Stage 2 of the model selection: the burden runs of the candidate roots, both trait "
+                             "types; writes the table of scallionML/train.py --select")
+    parser.add_argument("--n-split", type=int, default=2000, help="Random gene splits of --model-selection")
     parser.add_argument("--test", action="store_true", help="Read the --test outputs of burden.py")
     main(parser.parse_args())

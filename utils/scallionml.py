@@ -1,6 +1,7 @@
 import hashlib
 import json
 from functools import lru_cache
+from importlib.metadata import version
 
 import joblib
 import numpy as np
@@ -12,10 +13,8 @@ from sklearn.preprocessing import QuantileTransformer
 
 from utils.io import open_file
 from utils.resources import (
-    MEAN5_SEEDS,
     N_FOLDS,
     SCALLIONML_FEATURES as FEATURES,
-    SCALLIONML_PARAMS,
     SCORE,
     get_processed_path,
     get_scallionml_cv_path,
@@ -24,8 +23,6 @@ from utils.resources import (
 )
 
 KEY = ["chrom", "pos", "ref", "alt"]
-ML_NAME, ML_SINGLE = "mono_hgb5", "mono_hgb"      # scallionML (mean of five fits), one of its fits
-SEED_COLS = [f"scallionML_s{s}" for s in MEAN5_SEEDS]
 N_JOBS = 12                                       # threads of LightGBM and XGBoost
 MIN_GENE_N = 30                                   # informative variants for a per-gene correlation
 
@@ -59,17 +56,9 @@ def gene_folds(df):
     return folds_of(gene_fold(df.gene_symbol))
 
 
-def random_folds(df, seed):
-    """A random assignment of the genes to the folds (train.py --fold-noise): genes in sorted order, permuted,
-    modulo the number of folds."""
-    genes = np.array(sorted(df.gene_symbol.unique()))
-    g2f = pd.Series(np.random.default_rng(seed).permutation(len(genes)) % N_FOLDS, index=genes)
-    return folds_of(df.gene_symbol.map(g2f).to_numpy())
-
-
 # ---------------------------------------------------------------------------
 # models: every model takes a DataFrame of predictors (NaN allowed) and is non-decreasing in every
-# predictor, except free_xgb, kept as an unconstrained reference
+# predictor, except free_xgb, kept as an unconstrained comparison
 # ---------------------------------------------------------------------------
 class SingleFeature:
     """Baseline: one predictor as the score, NaN filled with its training median."""
@@ -121,30 +110,12 @@ class Native:
         return self.est.predict(X)
 
 
-class MeanOfSeeds:
-    """scallionML: the mean prediction of mono_hgb fits that differ only in random_state (the seed sets
-    the 10% of rows used for early stopping)."""
-    def __init__(self, n_features, seeds=MEAN5_SEEDS, **p):
-        self.seeds = tuple(seeds)
-        self.models = [HistGradientBoostingRegressor(monotonic_cst=[1] * n_features, random_state=s, **p)
-                       for s in self.seeds]
-
-    def fit(self, X, y, w=None):
-        for m in self.models:
-            m.fit(X, y, sample_weight=w)
-        return self
-
-    def predict(self, X):
-        return np.mean([m.predict(X) for m in self.models], axis=0)
-
-
-def build(name, n_features, **p):
+def build(name, n_features, seed=0, **p):
+    """A model by name: the baselines, or a tree model family with setting p and random_state seed."""
     from lightgbm import LGBMRegressor
     from xgboost import XGBRegressor
 
     mono = [1] * n_features
-    if name == ML_NAME:
-        return MeanOfSeeds(n_features, **p)
     if name == "rank_mean":
         return RankMean()
     if name == "pos_linear":
@@ -153,36 +124,76 @@ def build(name, n_features, **p):
         return SingleFeature(name.split(":", 1)[1])
     if name == "mono_gam":                         # additive: no interactions between predictors
         return Native(HistGradientBoostingRegressor(
-            monotonic_cst=mono, interaction_cst="no_interactions", random_state=0, **p))
+            monotonic_cst=mono, interaction_cst="no_interactions", random_state=seed, **p))
     if name == "mono_hgb":
-        return Native(HistGradientBoostingRegressor(monotonic_cst=mono, random_state=0, **p))
+        return Native(HistGradientBoostingRegressor(monotonic_cst=mono, random_state=seed, **p))
     if name == "mono_lgbm":
         return Native(LGBMRegressor(monotone_constraints=mono, monotone_constraints_method="advanced",
-                                    n_jobs=N_JOBS, verbose=-1, random_state=0, **p))
+                                    n_jobs=N_JOBS, verbose=-1, random_state=seed, **p))
     if name == "mono_xgb":
         return Native(XGBRegressor(monotone_constraints=tuple(mono), tree_method="hist",
-                                   n_jobs=N_JOBS, random_state=0, **p))
+                                   n_jobs=N_JOBS, random_state=seed, **p))
     if name == "free_xgb":
-        return Native(XGBRegressor(tree_method="hist", n_jobs=N_JOBS, random_state=0, **p))
+        return Native(XGBRegressor(tree_method="hist", n_jobs=N_JOBS, random_state=seed, **p))
     raise ValueError(name)
 
 
+# the candidates: the tuned model families, in the order of the search; free_xgb is a comparison, never
+# selected, because the model must be monotone
+TUNABLE = ("mono_gam", "mono_hgb", "mono_lgbm", "mono_xgb", "free_xgb")
+SELECTABLE = ("mono_gam", "mono_hgb", "mono_lgbm", "mono_xgb")
+LIBRARY = {"mono_gam": "scikit-learn", "mono_hgb": "scikit-learn", "mono_lgbm": "lightgbm", "mono_xgb": "xgboost",
+           "free_xgb": "xgboost"}
+
+
 @lru_cache(maxsize=None)
-def selected_params():
-    """The setting of each tuned model chosen by train.py --search (highest within-gene correlation in CV)."""
+def search_best_params():
+    """Stage 1: the setting of each tuned model family chosen by train.py --search (highest within-gene
+    correlation in CV)."""
     with open_file(get_scallionml_cv_path("search_best_params")) as f:
         return json.load(f)
 
 
 def model_params(name):
-    """Settings of a model: scallionML and its single fit the fixed SCALLIONML_PARAMS, the other tuned models
-    their search winner, untuned models none."""
-    if name in (ML_NAME, ML_SINGLE):
-        return dict(SCALLIONML_PARAMS)
-    return selected_params().get(name, {}) if name in TUNABLE else {}
+    """Setting of a model: its stage 1 winner for a tuned family, none for an untuned model."""
+    return dict(search_best_params()[name]) if name in TUNABLE else {}
 
 
-TUNABLE = ("mono_gam", "mono_hgb", "mono_lgbm", "mono_xgb", "free_xgb")
+@lru_cache(maxsize=None)
+def selected_model():
+    """Stage 2: the winning family and its setting, {"model": name, "params": {...}} (train.py --select).
+    This model is scallionML."""
+    with open_file(get_scallionml_cv_path("selected_model")) as f:
+        sel = json.load(f)
+    assert sel["model"] in SELECTABLE, f"{sel['model']} is not a monotone family"
+    return sel
+
+
+def ratio_sq(x, ref):
+    """Squared ratio of the mean burden signal of x to that of ref (per-gene signals of the same genes)."""
+    return (np.mean(x) / np.mean(ref)) ** 2
+
+
+def pick_winner(ratios):
+    """Stage 2 rule: the monotone family with the highest squared ratio against AlphaMissense; ratios: family ->
+    ratio_sq(signal of its exome-wide weight, signal of AlphaMissense's). free_xgb is never picked."""
+    cand = [m for m in ratios if m in SELECTABLE]
+    assert cand, "no monotone family among the candidates"
+    return max(cand, key=lambda m: ratios[m])
+
+
+def library_version(name):
+    """Library of a tree model family and its installed version."""
+    return LIBRARY[name], version(LIBRARY[name])
+
+
+def n_trees(est):
+    """Number of trees of a fitted native estimator (scikit-learn, LightGBM or XGBoost)."""
+    if hasattr(est, "n_iter_"):
+        return int(est.n_iter_)
+    if hasattr(est, "booster_"):
+        return int(est.booster_.current_iteration())
+    return int(est.get_booster().num_boosted_rounds())
 
 
 def sample_params(name, rng):
@@ -279,7 +290,7 @@ def load_training_table(columns=None):
 
 
 def load_oof(df):
-    """Out-of-fold scallionML (train.py --fit), in the row order of df: the five fits and their mean."""
+    """Out-of-fold scallionML (train.py --fit), in the row order of df."""
     o = pd.read_parquet(get_scallionml_cv_path("oof_predictions"))
     assert o.markerID.is_unique and df.markerID.is_unique, "markerID is not one row per variant"
     o = o.set_index("markerID").loc[df.markerID.to_numpy()]
@@ -288,10 +299,15 @@ def load_oof(df):
 
 
 def load_model():
-    """scallionML: scikit-learn VotingRegressor of the five fits on all genes (train.py --fit)."""
+    """scallionML: the estimator of the selected family fitted on all genes (train.py --fit), as saved by its
+    library's scikit-learn interface; predict() takes a DataFrame of the predictors."""
     with open_file(get_scallionml_model_path("model"), "rb") as f:
         model = joblib.load(f)
-    assert list(model.feature_names_in_) == FEATURES
+    meta = load_model_metadata()
+    sel = selected_model()
+    assert (meta["model"], meta["params"]) == (sel["model"], sel["params"]), \
+        "model.pkl is not the selected model: rerun --fit"
+    assert meta["features"] == FEATURES and list(model.feature_names_in_) == FEATURES
     return model
 
 

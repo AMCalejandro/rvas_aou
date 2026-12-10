@@ -4,7 +4,6 @@ import json
 import numpy as np
 import pandas as pd
 from scipy.stats import rankdata
-from sklearn.ensemble import HistGradientBoostingRegressor
 
 from utils.io import open_file
 from utils.resources import (
@@ -21,11 +20,8 @@ from utils.resources import (
     get_scallionml_results_path,
 )
 from utils.scallionml import (
-    ML_NAME,
-    ML_SINGLE,
     MIN_GENE_N,
     PREDICTOR_NAMES as NAMES,
-    SEED_COLS,
     auroc,
     build,
     gene_folds,
@@ -34,7 +30,9 @@ from utils.scallionml import (
     load_oof,
     load_training_table,
     model_params,
+    n_trees,
     oof,
+    selected_model,
     spearman_cols,
 )
 
@@ -72,46 +70,28 @@ def load_cv():
 
 
 def cv_predict(df, folds, o, model, feats=FEATURES):
-    """Out-of-fold prediction of a model of the zoo. scallionML and its single fit (random_state 0) are those
-    of train.py --fit, the same fits."""
-    if model == ML_NAME and feats == FEATURES:
+    """Out-of-fold prediction of a model. "scallionML" is the selected model; with all predictors, it and its
+    family are the fits of train.py --fit."""
+    sel = selected_model()
+    if model == "scallionML":
+        model = sel["model"]
+    if model == sel["model"] and feats == FEATURES:
         return o.scallionML.to_numpy()
-    if model == ML_SINGLE and feats == FEATURES:
-        return o[SEED_COLS[0]].to_numpy()
     return oof(df, folds, model, model_params(model), feats)
 
 
-def assignment_range():
-    """Model of the zoo -> out-of-fold correlation over the random fold assignments of train.py --fold-noise
-    (min, mean, max) and the difference from scallionML on the same folds (this minus scallionML)."""
-    with open_file(get_scallionml_cv_path("fold_noise")) as f:
-        t = pd.read_csv(f, sep="\t")
-    # one candidate per model: scallionML at its fixed setting (the other settings of it are sensitivity rows)
-    t = t[(t.folds == "random") & ((t.model != ML_NAME) | (t.candidate == "scallionML"))]
-    assert not t.duplicated(["assignment", "model"]).any()
-    out = {}
-    for col, comp in (("rho_hq_within", "within"), ("rho_hq", "pooled"), ("wg_rho_hq", "median_per_gene")):
-        w = t.pivot(index="assignment", columns="model", values=col)
-        d = w.sub(w[ML_NAME], axis=0)
-        out[comp] = pd.DataFrame({"assign_min": w.min(), "assign_mean": w.mean(), "assign_max": w.max(),
-                                  "assign_diff_min": d.min(), "assign_diff_max": d.max(),
-                                  "assign_n_better": (d > 0).sum(), "n_assignments": len(w)})
-    return out
-
-
 # ---------------------------------------------------------------------------
-# Fig 4: cross-fitted ranking, percentiles, ClinVar, counts
+# Fig 3 and ED Fig 7: cross-fitted ranking, percentiles, ClinVar, counts
 # ---------------------------------------------------------------------------
 PCT_EDGES = [0, 50, 75, 90, 95, 99, 100]
 PCT_LAB = ["0–50", "50–75", "75–90", "90–95", "95–99", "99–100"]
-RANK_TO_ZOO = {"scallionML": ML_NAME, "scallionML_single_fit": ML_SINGLE, "rank_mean": "rank_mean", "AM": "single:AM"}
 
 
 def overview():
     """Cross-fitted over all genes; the production model on ClinVar missense variants in genes without a
     Scallion score."""
     rng = np.random.default_rng(SEED)
-    params = model_params(ML_SINGLE)
+    sel = selected_model()
     df, folds, o = load_cv()
     fold_genes = df.groupby("fold").gene_symbol.nunique()
     stats = {
@@ -120,15 +100,14 @@ def overview():
         "train_multi_trait_genes": int(df.groupby("gene_symbol").multi_trait.first().sum()),
         "n_folds": len(folds), "fold_genes": [int(v) for v in fold_genes],
         "fold_informative": [int(v) for v in df.groupby("fold").hq.sum()],
-        "n_predictors": len(FEATURES), "params": params,
+        "n_predictors": len(FEATURES), "model": sel["model"], "params": sel["params"],
         "feature_missing_pct": (df[FEATURES].isna().mean() * 100).round(1).rename(NAMES).to_dict(),
     }
 
     # cross-fitted, all genes
     no_cv = [f for f in FEATURES if f not in CLINVAR_TRAINED]
-    specs = {"scallionML": (ML_NAME, FEATURES),
-             "scallionML_single_fit": (ML_SINGLE, FEATURES),             # one of the five fits (random_state 0)
-             "scallionML_no_clinvar_trained": (ML_NAME, no_cv),
+    specs = {"scallionML": ("scallionML", FEATURES),
+             "scallionML_no_clinvar_trained": ("scallionML", no_cv),
              "rank_mean": ("rank_mean", FEATURES)}
     specs.update({f: (f"single:{f}", FEATURES) for f in FEATURES})
     P = pd.DataFrame({name: cv_predict(df, folds, o, model, feats) for name, (model, feats) in specs.items()})
@@ -162,21 +141,10 @@ def overview():
         "scallionML_minus_this": rho_within[j_ml] - rho_within,
         "diff_ci_low": np.percentile(diff, 2.5, 0), "diff_ci_high": np.percentile(diff, 97.5, 0),
     })
-    # the same, over the random fold assignments (the models of train.py --fold-noise)
-    ar = assignment_range()["within"]
-    zoo = rank.model.map(RANK_TO_ZOO)
-    for c in ("assign_min", "assign_max"):
-        rank[c] = zoo.map(ar[c]).to_numpy()
-    rank["assign_scallionML_minus_this_min"] = zoo.map(-ar.assign_diff_max).to_numpy()
-    rank["assign_scallionML_minus_this_max"] = zoo.map(-ar.assign_diff_min).to_numpy()
-    rank["assign_n_scallionML_better"] = zoo.map(ar.n_assignments - ar.assign_n_better).to_numpy()
-    rank.loc[rank.model == "scallionML", ["assign_scallionML_minus_this_min", "assign_scallionML_minus_this_max",
-                                          "assign_n_scallionML_better"]] = np.nan
     rank = rank.sort_values("rho_within", ascending=False)
     write_tsv(rank, "crossfit_ranking.tsv", index=False, float_format="%.4f")
     print(rank.round(3).to_string(index=False))
     stats["genes_with_30_informative"] = int(big.g.nunique())
-    stats["n_fold_assignments"] = int(ar.n_assignments.iloc[0])
 
     # Scallion score by percentile of the prediction (cross-fitted, informative variants), same resamples
     rows = []
@@ -209,8 +177,7 @@ def overview():
 
     # ClinVar missense variants in genes without a Scallion score
     prod = load_model()
-    stats["production_model"] = {"seeds": len(prod.estimators_),
-                                 "trees_per_fit": [int(m.n_iter_) for m in prod.estimators_]}
+    stats["production_model"] = {"model": sel["model"], "estimator": type(prod).__name__, "trees": n_trees(prod)}
     p_all = prod.predict(df[FEATURES])
     stats["production_prediction"] = {k: round(float(v), 4) for k, v in
                                       zip(["median", "p99", "max"], [np.median(p_all), np.percentile(p_all, 99), p_all.max()])}
@@ -220,7 +187,7 @@ def overview():
     cv = load_clinvar_eval()
     cv = cv[~cv.ensg.isin(set(df.ensembl_id))].reset_index(drop=True)
     S = {"scallionML": prod.predict(cv[FEATURES]),
-         "scallionML_no_clinvar_trained": build(ML_NAME, len(no_cv), **params).fit(
+         "scallionML_no_clinvar_trained": build(sel["model"], len(no_cv), **sel["params"]).fit(
              df[no_cv], df[SCORE].to_numpy()).predict(cv[no_cv]),
          "rank_mean": build("rank_mean", len(FEATURES)).fit(df[FEATURES], None).predict(cv[FEATURES])}
     S.update({f: cv[f].to_numpy() for f in FEATURES})
@@ -254,9 +221,9 @@ def overview():
 
 
 # ---------------------------------------------------------------------------
-# ED Fig 2 (a, c, d, e): why the model is monotone
+# ED Fig 5 (a, c, d) and ED Fig 6: why the model is monotone
 # ---------------------------------------------------------------------------
-MONO_MODELS = {"free_xgb": "Unconstrained", ML_NAME: "Monotone (scallionML)"}
+MONO_MODELS = {"free_xgb": "Unconstrained", "scallionML": "Monotone (scallionML)"}
 
 
 def decompose(d, cols, rng):
@@ -284,8 +251,10 @@ def decompose(d, cols, rng):
 def monotone():
     rng = np.random.default_rng(SEED)
     df, folds, o = load_cv()
+    sel = selected_model()
     stats = {"genes": df.gene_symbol.nunique(), "informative": int(df.hq.sum()),
-             "free_xgb_params": model_params("free_xgb"), "mono_hgb_params": model_params(ML_SINGLE)}
+             "free_xgb_params": model_params("free_xgb"), "scallionML_model": sel["model"],
+             "scallionML_params": sel["params"]}
 
     # each predictor, within and between genes (all genes, informative variants)
     hq = df[df.hq]
@@ -308,10 +277,10 @@ def monotone():
     gm.insert(0, "n_informative", hq.groupby("gene_symbol").size())
     write_tsv(gm, "monotone_gene_means.tsv", float_format="%.5f")
 
-    # partial dependence of both models, fitted to all genes (scallionML: the five fits of the production model,
-    # same settings and seeds)
-    fitted = {m: build(m, len(FEATURES), **model_params(m)).fit(df[FEATURES], df[SCORE].to_numpy())
-              for m in MONO_MODELS}
+    # partial dependence of both models, fitted to all genes (scallionML: the production model)
+    fitted = {"free_xgb": build("free_xgb", len(FEATURES), **model_params("free_xgb")).fit(df[FEATURES],
+                                                                                         df[SCORE].to_numpy()),
+              "scallionML": load_model()}
     X = df[FEATURES].sample(20000, random_state=0)
     rows = []
     for f in FEATURES:
@@ -324,7 +293,7 @@ def monotone():
     pdp = pd.DataFrame(rows)
     write_tsv(pdp, "monotone_partial_dependence.tsv", index=False, float_format="%.5f")
     chg = pdp.groupby("name").agg(free_low_to_high=("free_xgb", lambda s: s.iloc[-1] - s.iloc[0]),
-                                  mono_low_to_high=(ML_NAME, lambda s: s.iloc[-1] - s.iloc[0]))
+                                  mono_low_to_high=("scallionML", lambda s: s.iloc[-1] - s.iloc[0]))
     print(chg.sort_values("free_low_to_high").round(4).to_string())
     stats["partial_dependence_low_to_high"] = chg.round(4).to_dict("index")
 
@@ -341,9 +310,9 @@ def monotone():
                 lo, hi = np.percentile(dr[m][k], [2.5, 97.5])
                 rows.append({"set": sname, "component": k, "model": m, "label": MONO_MODELS[m], "n_variants": n,
                              "n_genes": ng, "rho": est[m][k], "ci_low": lo, "ci_high": hi})
-            dlt = dr["free_xgb"][k] - dr[ML_NAME][k]
-            rows.append({"set": sname, "component": k, "model": "free_xgb_minus_" + ML_NAME, "label": "difference",
-                         "n_variants": n, "n_genes": ng, "rho": est["free_xgb"][k] - est[ML_NAME][k],
+            dlt = dr["free_xgb"][k] - dr["scallionML"][k]
+            rows.append({"set": sname, "component": k, "model": "free_xgb_minus_scallionML", "label": "difference",
+                         "n_variants": n, "n_genes": ng, "rho": est["free_xgb"][k] - est["scallionML"][k],
                          "ci_low": np.percentile(dlt, 2.5), "ci_high": np.percentile(dlt, 97.5)})
     dec = pd.DataFrame(rows)
     write_tsv(dec, "monotone_decomposition.tsv", index=False, float_format="%.4f")
@@ -352,7 +321,7 @@ def monotone():
 
 
 # ---------------------------------------------------------------------------
-# ED Fig 2b: gene constraint and the negative between-gene correlations
+# ED Fig 5b: gene constraint and the negative between-gene correlations
 # ---------------------------------------------------------------------------
 FIVE = ["mpc", "MisFit_S", "gpn_msa", "popEVE", "phylop"]
 AC_BINS, AC_LABELS = [0, 1.5, 5.5, 20, 1e9], ["1", "2-5", "6-20", ">20"]
@@ -483,12 +452,11 @@ def constraint():
 
 
 # ---------------------------------------------------------------------------
-# ED Fig 3 and ED Fig 4 (a, b): model comparison, contribution of each predictor
+# ED Fig 6, Supplementary Figs 1 and 2: stage 1 model comparison, contribution of each predictor
 # ---------------------------------------------------------------------------
-N_PERM, N_SEED = 100, 30
-BENCH_MODELS = {                                  # zoo name -> label, family
-    ML_NAME: ("scallionML (mean of five monotone fits, scikit-learn)", "monotone trees"),
-    "mono_hgb": ("Monotone, scikit-learn, one fit", "monotone trees"),
+N_PERM = 100
+BENCH_MODELS = {                                  # model -> label, family: the tuned families, then the baselines
+    "mono_hgb": ("Monotone, scikit-learn", "monotone trees"),
     "mono_lgbm": ("Monotone, LightGBM", "monotone trees"),
     "mono_xgb": ("Monotone, XGBoost", "monotone trees"),
     "mono_gam": ("Monotone, additive", "monotone trees"),
@@ -553,45 +521,39 @@ def ci(v):
 
 
 def benchmark():
-    """Every model cross-fitted over all genes on the same folds; the random fold assignments of
-    train.py --fold-noise give the range of each correlation over other folds."""
+    """Stage 1: every model cross-fitted over all genes on the same folds, each tuned family at its best setting
+    of train.py --search; scallionML is the family selected in stage 2."""
     rng = np.random.default_rng(SEED)
     df, folds, o = load_cv()
     y = df[SCORE].to_numpy()
-    params = model_params(ML_NAME)
-    stats = {}
+    sel = selected_model()
+    stats = {"scallionML_model": sel["model"]}
 
     # model comparison
     names = list(BENCH_MODELS)
     P = np.column_stack([cv_predict(df, folds, o, m) for m in names])
-    ar = assignment_range()
     rows = []
     sc = Scorer(df)
     est, dr, med = sc.point(P), sc.boot(P, rng), sc.median_per_gene(P)
-    j0 = names.index(ML_NAME)
+    j0 = names.index(sel["model"])
     for c in COMP:
         lo, hi = ci(dr[c])
         dlo, dhi = ci(dr[c] - dr[c][:, [j0]])
-        a = ar.get(c, pd.DataFrame()).reindex(names)
         for j, m in enumerate(names):
             rows.append({"set": "cross-fitted", "component": c, "model": m, "label": BENCH_MODELS[m][0],
-                         "family": BENCH_MODELS[m][1], "n_variants": sc.n, "n_genes": sc.n_genes,
-                         "rho": est[c][j], "ci_low": lo[j], "ci_high": hi[j],
+                         "family": BENCH_MODELS[m][1], "scallionML": j == j0, "n_variants": sc.n,
+                         "n_genes": sc.n_genes, "rho": est[c][j], "ci_low": lo[j], "ci_high": hi[j],
                          "diff_from_scallionML": est[c][j] - est[c][j0], "diff_ci_low": dlo[j], "diff_ci_high": dhi[j],
-                         "median_per_gene_rho": med[j] if c == "within" else np.nan,
-                         **{k: a.loc[m, k] if k in a else np.nan for k in
-                            ("assign_min", "assign_mean", "assign_max", "assign_diff_min", "assign_diff_max",
-                             "assign_n_better", "n_assignments")}})
+                         "median_per_gene_rho": med[j] if c == "within" else np.nan})
     bm = pd.DataFrame(rows)
     write_tsv(bm, "benchmark_models.tsv", index=False, float_format="%.4f")
     print(bm[bm.component != "pooled"].drop(columns=["family", "n_variants"]).round(3).to_string(index=False))
 
-    # the settings tried by the search on the current table (train.py --search); scallionML keeps its fixed setting
+    # the settings tried by the search (train.py --search); selected = the best setting of the family
     with open_file(get_scallionml_cv_path("search_trials")) as f:
         tr = pd.read_csv(f, sep="\t")
     tr = tr[tr.model.isin(names)].copy()
     tr["selected"] = tr[SELECTION_METRIC] == tr.groupby("model")[SELECTION_METRIC].transform("max")
-    tr.loc[tr.model == ML_SINGLE, "selected"] = False
     write_tsv(tr.rename(columns={"rho_hq": "rho_pooled", "rho_hq_within": "rho_within", "rho_hq_between": "rho_between",
                                  "wg_rho_hq": "median_per_gene_rho"})[
         ["model", "trial", "rho_within", "rho_pooled", "rho_between", "median_per_gene_rho", "selected", "params"]],
@@ -601,7 +563,8 @@ def benchmark():
                                       for m, t in tr.groupby("model")}
 
     # contribution of each predictor (cross-fitted: each fold scored by the model fitted without it)
-    fold_models = [build(ML_NAME, len(FEATURES), **params).fit(df.iloc[tr_][FEATURES], y[tr_]) for tr_, _ in folds]
+    fold_models = [build(sel["model"], len(FEATURES), **sel["params"]).fit(df.iloc[tr_][FEATURES], y[tr_])
+                   for tr_, _ in folds]
 
     def predict_cv(X):
         p = np.empty(len(X))
@@ -638,7 +601,7 @@ def benchmark():
     # leave one predictor out and refit; paired gene bootstrap of the change
     cols = [base]
     for f in FEATURES:
-        cols.append(cv_predict(df, folds, o, ML_NAME, [x for x in FEATURES if x != f]))
+        cols.append(cv_predict(df, folds, o, "scallionML", [x for x in FEATURES if x != f]))
         print(f"  without {f} done", flush=True)
     P = np.column_stack(cols)
     e, dr = sc.point(P), sc.boot(P, rng, comps=("within", "pooled"))
@@ -653,39 +616,6 @@ def benchmark():
     loo = pd.DataFrame(rows).sort_values("loss_within", ascending=False)
     write_tsv(loo, "importance_leave_one_out.tsv", index=False, float_format="%.5f")
     print(loo.round(4).to_string(index=False))
-
-    # refit noise: single fits with seeds 0-29 and the means of five of them; seeds 0-4 are the model,
-    # the other five groups show how much a mean of five still moves
-    def single_cv(s):
-        p = np.empty(len(df))
-        for tr_, te in folds:
-            p[te] = HistGradientBoostingRegressor(monotonic_cst=[1] * len(FEATURES), random_state=s, **params).fit(
-                df.iloc[tr_][FEATURES], y[tr_]).predict(df.iloc[te][FEATURES])
-        return p
-    Ps = np.column_stack([single_cv(s) for s in range(N_SEED)])
-    assert np.allclose(Ps[:, :5].mean(1), base)
-    Pm = np.column_stack([Ps[:, k:k + 5].mean(1) for k in range(0, N_SEED, 5)])
-    es, em = sc.point(Ps), sc.point(Pm)
-    seed = pd.concat([
-        pd.DataFrame({"kind": "single_fit", "seeds": [str(s) for s in range(N_SEED)], "within": es["within"],
-                      "pooled": es["pooled"], "between": es["between"]}),
-        pd.DataFrame({"kind": ["model"] + ["mean_of_five"] * (N_SEED // 5 - 1),
-                      "seeds": [f"{k}-{k + 4}" for k in range(0, N_SEED, 5)], "within": em["within"],
-                      "pooled": em["pooled"], "between": em["between"]})], ignore_index=True)
-    seed["within_minus_model"] = seed.within - b["within"][0]
-    write_tsv(seed, "importance_seed.tsv", index=False, float_format="%.5f")
-    print(seed.round(4).to_string(index=False))
-    for kind in ("single_fit", "mean_of_five"):
-        t = seed[seed.kind == kind]
-        stats[f"seed_within_range_{kind}"] = [float(t.within.min()), float(t.within.max())]
-        stats[f"seed_within_diff_range_{kind}"] = [float(t.within_minus_model.min()), float(t.within_minus_model.max())]
-        stats[f"seed_within_sd_{kind}"] = float(t.within.std(ddof=1))
-    # how far two fits are apart, variant by variant: within-gene percentile of the prediction, cross-fitted
-    pct = lambda v: pd.Series(v).groupby(df.gene_symbol.to_numpy()).rank(pct=True).to_numpy()
-    d1 = np.abs(pct(Ps[:, 0]) - pct(Ps[:, 1]))
-    d5 = np.abs(pct(Pm[:, 0]) - pct(Pm[:, 1]))
-    stats["crossfit_share_moved_over_0.05_in_gene_percentile"] = {"two_single_fits": float((d1 > 0.05).mean()),
-                                                                  "two_means_of_five": float((d5 > 0.05).mean())}
 
     # correlation between predictors (within genes), to read the permutation result against
     hq = df[df.hq]
@@ -702,7 +632,7 @@ def benchmark():
 # ---------------------------------------------------------------------------
 # text: cross-fitted within-gene correlation by allele count and by strength of evidence
 # ---------------------------------------------------------------------------
-PRECISION_MODELS = {"scallionML": ML_NAME, "AM": "single:AM", "rank_mean": "rank_mean"}
+PRECISION_MODELS = {"scallionML": "scallionML", "AM": "single:AM", "rank_mean": "rank_mean"}
 AC_EDGES, AC_LAB = [0, 1.5, 5.5, 10.5, 50, np.inf], ["1", "2–5", "6–10", "11–50", ">50"]
 LR_EDGES, LR_LAB = [1, 2, 4, 8, np.inf], ["1–2", "2–4", "4–8", ">8"]
 
@@ -762,11 +692,12 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Tables of the scallionML section.")
     parser.add_argument("--overview", action="store_true",
-                        help="Fig 4: cross-fitted ranking, percentiles, ClinVar, counts")
+                        help="Fig 3 and ED Fig 7: cross-fitted ranking, percentiles, ClinVar, counts")
     parser.add_argument("--monotone", action="store_true",
-                        help="ED Fig 2 a, c, d, e and ED Fig 4c: within and between genes, partial dependence")
-    parser.add_argument("--constraint", action="store_true", help="ED Fig 2b: gene constraint (under a minute)")
+                        help="ED Fig 5 a, c, d, ED Fig 6 and Supplementary Fig 2: within and between genes, partial dependence")
+    parser.add_argument("--constraint", action="store_true", help="ED Fig 5b: gene constraint (under a minute)")
     parser.add_argument("--benchmark", action="store_true",
-                        help="ED Fig 3 and ED Fig 4 a, b: model comparison, contribution of each predictor")
+                        help="ED Fig 6, Supplementary Figs 1 and 2: stage 1 model comparison, contribution of each "
+                             "predictor")
     parser.add_argument("--precision", action="store_true", help="Text: cross-fitted correlation by allele count")
     main(parser.parse_args())

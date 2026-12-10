@@ -170,14 +170,11 @@ def get_scallion_results_path(result_type: str, name: str):
 SCALLIONML_FEATURES = ["AM", "mcap", "esm1b", "gmvp", "phylop", "sift", "cadd", "cpt", "gpn_msa",
                        "ESM_1v", "EVE", "popEVE", "MisFit_D", "MisFit_S", "mpc", "polyphen"]
 CLINVAR_TRAINED = ["gmvp", "mcap", "mpc", "polyphen"]       # trained on ClinVar- or HGMD-type labels
-MEAN5_SEEDS = (0, 1, 2, 3, 4)                     # scallionML = mean of five fits with these random_state
-# Settings of each of the five fits of scallionML, fixed. A setting of the search grid (train.py --search): of the
-# 12 searched it has the highest pooled correlation, and within genes it is within the noise of the fold assignment
-# of the best one (train.py --fold-noise).
-SCALLIONML_PARAMS = {"learning_rate": 0.05, "max_iter": 800, "max_leaf_nodes": 7, "min_samples_leaf": 100,
-                     "l2_regularization": 10.0}
-# The settings of the other tuned models are chosen by train.py --search (5-fold CV over all genes, the setting
-# with the highest within-gene correlation) and read from get_scallionml_cv_path("search_best_params").
+# Model selection. Stage 1 (train.py --search): 12 random settings of each tuned model family, 5-fold CV over all
+# genes; per family, the setting with the highest SELECTION_METRIC (get_scallionml_cv_path("search_best_params")).
+# Stage 2 (weighted_burden/build_tables.py --model-selection): each family at that setting scored, weighted and
+# burden-tested under its own root (get_scallionml_candidate_root); the winner (train.py --select) is scallionML,
+# read from get_scallionml_cv_path("selected_model").
 SELECTION_METRIC = "rho_hq_within"               # Spearman after subtraction of gene means, informative variants
 N_FOLDS = 5                                      # gene-grouped cross-fitting: fold = md5 of the gene symbol mod 5
 
@@ -193,21 +190,26 @@ def get_scallionml_input_path(name: str):
 
 def get_scallionml_cv_path(name: str):
     files = {
-        "search_trials": "search_trials.tsv",                    # every setting of every model
-        "search_summary": "search_summary.tsv",                  # best setting per model
-        "search_best_params": "search_best_params.json",         # selected setting per tuned model
-        "fold_noise": "fold_noise.tsv",                          # candidates over random fold assignments
+        "search_trials": "search_trials.tsv",                    # stage 1: every setting of every model
+        "search_summary": "search_summary.tsv",                  # stage 1: best setting per model
+        "search_best_params": "search_best_params.json",         # stage 1: best setting per tuned model family
+        "selected_model": "selected_model.json",                 # stage 2: {"model": family, "params": setting}
         "oof_predictions": "oof_predictions.parquet",            # scallionML out-of-fold, every training variant
     }
     assert name in files, f"Name has to be from {list(files)}"
     return f"{SCALLIONML_ROOT}/cv/{files[name]}"
 
 
+def get_scallionml_candidate_root(model: str, seed: int = 0):
+    """Root of one candidate of stage 2 (a full root for RVAS_AOU_ROOT): its Genebass scores (predict.py --genebass
+    --model), weights and burden run. seed: a refit with another seed (default 0, the candidate itself)."""
+    return f"{SCALLIONML_ROOT}/candidates/{model}{f'_seed{seed}' if seed else ''}"
+
+
 def get_scallionml_model_path(name: str):
     files = {
-        "model": "model.pkl",                                    # VotingRegressor of the five fits
+        "model": "model.pkl",                                    # the fitted estimator of the selected model
         "metadata": "metadata.json",
-        "oof_fits": "oof_single_fits.tsv",                       # out-of-fold: each fit and their mean
     }
     assert name in files, f"Name has to be from {list(files)}"
     return f"{SCALLIONML_ROOT}/model/{files[name]}"
@@ -217,6 +219,7 @@ def get_scallionml_prediction_path(name: str):
     files = {
         "genebass_production": "genebass_production.parquet",    # model fitted on all genes
         "genebass_crossfit": "genebass_crossfit.parquet",        # no gene scored by a model trained on it
+        "genebass_model": "genebass_model.json",                 # model, setting, seed and library of the two above
         "genebass_weights": "genebass_weights.tsv.gz",           # burden weights (calibrate.py)
         "genebass_predictions": "genebass_scallionML_predictions.tsv.gz",
         "calibration_curves": "calibration_curves.tsv",
@@ -259,6 +262,20 @@ def get_weighted_burden_run_path(name: str, test: bool = False):
     }
     assert name in files, f"Name has to be from {list(files)}"
     return f"{WEIGHTED_BURDEN_ROOT}/burden/{'test/' if test else ''}{files[name]}"
+
+
+def get_weighted_burden_model_selection_path(name: str):
+    """Stage 2 of the model selection (build_tables.py --model-selection), read by scallionML/train.py --select."""
+    files = {
+        "pergene_qt": "pergene_signal_quantitative.tsv.gz",      # per-gene signal of every candidate and reference
+        "pergene_bin": "pergene_signal_binary.tsv.gz",
+        "contrasts": "contrasts.tsv",                            # candidates against references, all genes
+        "heldout": "heldout_summary.tsv",                        # picked on half of the genes, measured on the other
+        "heldout_splits": "heldout_splits.tsv.gz",
+        "selection": "model_selection.tsv",                      # one row per candidate, the winner marked
+    }
+    assert name in files, f"Name has to be from {list(files)}"
+    return f"{WEIGHTED_BURDEN_ROOT}/model_selection/{files[name]}"
 
 
 def get_weighted_burden_results_path(result_type: str, name: str):

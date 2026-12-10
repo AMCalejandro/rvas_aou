@@ -14,7 +14,7 @@ from utils.resources import (
 )
 from utils.scallionml import KEY, load_clinvar_eval, load_training_table
 
-SCORES = ["scallionML", "AM", "rank_mean"]       # scallionML is the cross-fitted mean of five fits
+SCORES = ["scallionML", "AM", "rank_mean"]       # scallionML is the cross-fitted score
 POWERS = [2, 4, 8]                                # powers of the exome-wide rank
 SHARES = [5, 10, 15]                              # top X% kept by a threshold mask
 ID_COLS = ["locus", "ref", "alt", "gene"]
@@ -103,7 +103,7 @@ def steep_summary(w):
     the calibrated weight of the same score."""
     ref = [f"{c}__{t}" for c in SCORES for t in ("pg", "gc")] + ["AM_noimp__pg"]
     rows = []
-    for col in ref + [c for c in w.columns if c.split("__")[-1] in ("gr", "gp2", "gp4", "gp8", "cv", "pc", "pp4")]:
+    for col in ref + [c for c in w.columns if c.split("__")[-1] in ("gr", "gp2", "gp4", "gp8", "cv", "pc", "pp4", "raw")]:
         x = w[col]
         base = w[col.split("__")[0].replace("_noimp", "") + "__gc"]
         rows.append({"weight": col, "missing": int(x.isna().sum()), "median": x.median(), "p90": x.quantile(.9),
@@ -112,6 +112,23 @@ def steep_summary(w):
                      "spearman_with_calibrated": x.corr(base, method="spearman"),
                      "pearson_with_calibrated": x.corr(base)})
     return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# raw scores
+# ---------------------------------------------------------------------------
+def raw_weights(gb):
+    """The AlphaMissense pathogenicity score itself as the weight: AM_noimp__raw as given (a variant without a
+    score is not in the test), AM__raw with a missing score replaced by the mean of its gene."""
+    x = gb["AM"].astype(float)
+    assert x.dropna().between(0, 1).all(), "AlphaMissense score outside [0, 1]"
+    out = pd.DataFrame({"AM_noimp__raw": x, "AM__raw": x.fillna(x.groupby(gb.gene).transform("mean"))},
+                       index=gb.index)
+    print(f"AlphaMissense raw: scored {x.notna().sum():,} of {len(x):,} ({x.notna().mean():.4f}); range "
+          f"[{x.min():.4f}, {x.max():.4f}], median {x.median():.4f}; imputed by the gene mean "
+          f"{int((x.isna() & out.AM__raw.notna()).sum()):,}; still missing {int(out.AM__raw.isna().sum()):,}",
+          flush=True)
+    return out.round(5)
 
 
 # ---------------------------------------------------------------------------
@@ -163,7 +180,8 @@ def build_weights(overwrite):
 
     print("\n=== steep weights ===", flush=True)
     steep, curves = steep_weights(gb, main)
-    w = pd.concat([main, steep], axis=1)
+    print("\n=== raw scores ===", flush=True)
+    w = pd.concat([main, steep, raw_weights(gb)], axis=1)
     summ = steep_summary(w)
     write_tsv(curves, "steep_curves")
     write_tsv(summ, "steep_summary")

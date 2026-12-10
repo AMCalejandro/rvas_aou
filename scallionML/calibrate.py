@@ -13,9 +13,9 @@ from utils.scallionml import KEY, load_training_table
 EDGES = np.array([0, .1, .2, .3, .4, .5, .6, .7, .8, .9, .95, .99, 1.0])   # exome-wide percentile bins of the curve
 MIN_BIN = 200                                     # training variants for a bin to enter the curve
 W_MIN = 0.01                                      # smallest calibrated weight
-# scores turned into weights: scallionML (cross-fitted mean of five), its first fit alone, the untrained
-# mean rank, AlphaMissense; then the production scallionML
-CANDS = ["scallionML", "scallionML_s0", "rank_mean", "AM"]
+# scores turned into weights: scallionML (cross-fitted), the untrained mean rank, AlphaMissense; then the
+# production scallionML
+CANDS = ["scallionML", "rank_mean", "AM"]
 PERM_GC = ["scallionML", "AM"]                    # calibrated weights that also get shuffled controls
 PERM_SEED = 20261118
 

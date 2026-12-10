@@ -6,6 +6,7 @@ from utils.resources import (
     GENEBASS_GENE_MT,
     GENEBASS_VARIANT_MT,
     REQUESTER_PAYS_PROJECT,
+    ROOT,
     TMP_BUCKET,
     get_weighted_burden_run_path,
     get_weighted_burden_weights_path,
@@ -120,8 +121,9 @@ def run_quantitative(ht, weights, masks, test):
         agg[f"_sd_{w}"] = hl.agg.sum(mt.AC * (mt[w] ** 2))
     agg.update(count_aggs(mt, masks))
     gene_mt = mt.group_rows_by(mt.gene).partition_hint(1000).aggregate(**agg)
-    gene_mt = gene_mt.checkpoint(f"{TMP_BUCKET}/weighted_burden/{'test_' if test else ''}qt_burden_sums.mt",
-                                 overwrite=True)
+    # scratch checkpoint, one per root: runs of two roots at the same time must not write the same path
+    gene_mt = gene_mt.checkpoint(f"{TMP_BUCKET}/weighted_burden/{ROOT.split('/')[-1]}/"
+                                 f"{'test_' if test else ''}qt_burden_sums.mt", overwrite=True)
 
     s2y = gene_mt.sigma2_y
     gene_mt = gene_mt.select_entries(
