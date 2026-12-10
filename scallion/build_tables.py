@@ -8,7 +8,10 @@ import numpy as np
 import pandas as pd
 
 from utils.io import ensure_parent_dir, is_gcs_path, open_file
+from utils.plotting import wilson
 from utils.resources import (
+    AM_BENIGN,
+    AM_PATH,
     AT_PRIOR_KL,
     CLASS_COLS,
     FIT_ALPHA,
@@ -31,6 +34,7 @@ from utils.resources import (
 from utils.scallion import (
     DELTA,
     apply_scallion_qc,
+    load_annotated,
     load_eb_prior,
     load_scores,
     marker_id,
@@ -47,6 +51,7 @@ BASE_COLS = ["markerID", "gene_symbol", "mean_AC", "traits_used", "lr_spread", "
 SCORES_VSM_COLS = (KEY + ["mean_AC", "gene_symbol", "ensembl_id", "scallion_llr", "traits_used", "lr_spread", "hq",
                           "hq_strict"]
                    + [p + "_eb" for p in PER_PRIOR] + ["ensg"] + VSM_COLS)
+PCSK9_VARIANTS = ["N157K", "R46L", "E40K"]          # Fig. 1b: LoF-like, partial, opposite
 CLASS = ["LoF-like (δ=+1)", "partial LoF (δ=+0.5)", "null (δ=0)", "partial opposite (δ=−0.5)", "opposite (δ=−1)"]
 
 
@@ -257,17 +262,75 @@ def annotate():
           f"{g.mis_z.notna().sum()} with gnomAD constraint")
 
 
+# ---------------------------------------------------------------------------
+# tables of single figure panels
+# ---------------------------------------------------------------------------
+def pcsk9_per_trait(analysis_name: str):
+    """Fig. 1b: per-trait missense estimates of three PCSK9 variants and the combined pLoF effect, as scored."""
+    run = get_scallion_run_path(analysis_name).rstrip("/")
+    read = lambda name: pd.read_csv(f"{run}/inputs/PCSK9_{name}.tsv", sep="\t", dtype={"key": str})
+    df = load_annotated(columns=["markerID", "gene_symbol", "protein_variant", SCORE, "traits_used", "mean_AC"])
+    v = df[(df.gene_symbol == "PCSK9") & df.protein_variant.isin(PCSK9_VARIANTS)]
+    assert len(v) == len(PCSK9_VARIANTS)
+    gp = pd.read_csv(get_scallion_gene_table_path("gene_pairs"), sep="\t", dtype={"phenocode": str, "coding": str})
+    gp = gp[gp.gene_symbol == "PCSK9"].assign(key=lambda d: d.phenocode + "_" + d.coding.fillna(""))
+    gp["trait"] = np.where(gp.coding_description.notna(), gp.description + ": " + gp.coding_description.astype(str),
+                           gp.description)
+    t = (read("missense").merge(v, on="markerID")
+         .merge(read("plof")[["key", "BETA_meta", "SE_meta"]], on="key", how="left")
+         .merge(gp[["key", "trait", "trait_type"]], on="key", how="left"))
+    # as the scorer (run_scallion.compute_scallion_scores): a trait is used when both estimates are finite
+    # and both standard errors positive; SE = 0 is Genebass's P value underflow
+    t["used"] = (np.isfinite(t.BETA) & np.isfinite(t.SE) & (t.SE > 0) & np.isfinite(t.BETA_meta) & (t.SE_meta > 0))
+    t["note"] = np.where(t.SE == 0, "SE = 0, not used by the score", "")
+    assert (t.groupby("protein_variant").used.sum() == t.groupby("protein_variant").traits_used.first()).all()
+    t = t.assign(order=t.protein_variant.map({p: i for i, p in enumerate(PCSK9_VARIANTS)})).sort_values(["order", "key"])
+    cols = ["gene_symbol", "protein_variant", "markerID", SCORE, "traits_used", "mean_AC", "key", "trait",
+            "trait_type", "BETA", "SE", "AC", "BETA_meta", "SE_meta", "used", "note"]
+    t[cols].to_csv(get_scallion_table_path("pcsk9_per_trait"), sep="\t", index=False, float_format="%.17g")
+    print(t[cols].drop(columns=["markerID", "trait"]).round(3).to_string(index=False))
+
+
+def clinvar_by_am_class():
+    """Extended Data Fig. 2c: pathogenic share of classified informative variants within each AlphaMissense class,
+    LoF-like (score above PLOF_LIKE) against the other variants, with Wilson intervals."""
+    df = load_annotated(columns=["gene_symbol", "hq", SCORE, "AM", "y"])
+    d = df[df.hq & df.y.notna() & df.AM.notna()].copy()
+    d["am_class"] = np.where(d.AM < AM_BENIGN, "likely benign", np.where(d.AM > AM_PATH, "likely pathogenic", "ambiguous"))
+    d["group"] = np.where(d[SCORE] > PLOF_LIKE, "LoF-like", "other")
+    rows = []
+    for c in ["likely benign", "ambiguous", "likely pathogenic"]:
+        for grp in ["LoF-like", "other", "all"]:
+            x = d[(d.am_class == c) & ((d.group == grp) | (grp == "all"))]
+            k, n = int(x.y.sum()), len(x)
+            lo, hi = wilson(k, n)
+            rows.append(dict(am_class=c, group=grp, n=n, n_path=k, pct_path=k / n * 100, wilson_lo=lo * 100,
+                             wilson_hi=hi * 100, n_genes=x.gene_symbol.nunique(),
+                             n_genes_path=x[x.y == 1].gene_symbol.nunique()))
+    t = pd.DataFrame(rows)
+    t.to_csv(get_scallion_table_path("clinvar_by_am_class"), sep="\t", index=False)
+    print(t.round(2).to_string(index=False))
+
+
 def main(args):
     if args.build_scores:
         build_scores(args.analysis_name, args.overwrite)
     if args.annotate:
         annotate()
+    if args.pcsk9_per_trait:
+        pcsk9_per_trait(args.analysis_name)
+    if args.clinvar_by_am_class:
+        clinvar_by_am_class()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Scallion score tables.")
     parser.add_argument("--build-scores", action="store_true", help="QC, empirical-Bayes prior, scores, predictors")
     parser.add_argument("--annotate", action="store_true", help="Annotated variant table and gene summary")
+    parser.add_argument("--pcsk9-per-trait", action="store_true",
+                        help="Fig. 1b table: per-trait estimates of three PCSK9 variants (reads the run inputs)")
+    parser.add_argument("--clinvar-by-am-class", action="store_true",
+                        help="Extended Data Fig. 2c table: ClinVar share within AlphaMissense classes")
     parser.add_argument("--analysis-name", type=str, default=SCALLION_RUN,
                         help="Name of the scoring run (scallion/runs/{analysis-name}/)")
     parser.add_argument("--overwrite", action="store_true", help="Copy the per-gene files of the run again")

@@ -36,6 +36,7 @@ HQ_LR_SPREAD = 1.0                        # informative: largest minus smallest 
 HQ_STRICT_LR_SPREAD = 2.0
 AT_PRIOR_KL = 0.05                        # posterior indistinguishable from the prior below this KL
 PLOF_LIKE, GOF_LIKE = 0.5, -0.25          # descriptive cut-offs: LoF-like and opposite direction
+AM_PATH, AM_BENIGN = 0.564, 0.34         # AlphaMissense class boundaries (likely pathogenic above, likely benign below)
 
 # Variant effect predictors attached to the score table
 VSM_COLS = ["AM", "mcap", "esm1b", "gmvp", "phylop", "sift", "cadd", "cpt", "gpn_msa", "ESM_1v", "EVE",
@@ -141,6 +142,8 @@ def get_scallion_table_path(name: str):
         "scores_vsm": "scallion_w_vsm_scallion_eb_dedup.tsv.gz",  # scores + predictors
         "annotated": "scallion_annotated.parquet",                # the table every figure reads
         "gene_summary": "gene_summary.tsv",
+        "pcsk9_per_trait": "pcsk9_per_trait.tsv",                 # Fig. 1b: three PCSK9 variants, trait by trait
+        "clinvar_by_am_class": "clinvar_by_am_class.tsv",         # Extended Data Fig. 2c
     }
     assert name in files, f"Name has to be from {list(files)}"
     return f"{SCALLION_ROOT}/tables/{files[name]}"
