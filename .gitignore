@@ -10,3 +10,5 @@ CLAUDE.md
 HANDOVER.md
 manuscript/
 /external/
+debug/
+saige_pipeline.log
