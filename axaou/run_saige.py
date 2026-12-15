@@ -84,15 +84,56 @@ def weighted_slim_calls(groups: str) -> list:
     return sorted(((e, False) for e in entries), key=lambda c: -len(c[0].split(':')))
 
 
+# Raw step-2 results are plain text or, with --gzip-results, gzipped in the job before the copy to the bucket
+RESULT_GZ = '.gz'
+
+
+def list_result_files(source, suffix: str) -> list:
+    """Raw SAIGE result files ending in `suffix`, plain or gzipped, sorted.
+
+    source: a results directory, or the list of its paths. A chunk found in both forms is an error
+    (it would be loaded twice).
+    """
+    if isinstance(source, str):
+        source = [m.path for m in hfs.ls(source)] if hfs.exists(source) else []
+    paths = sorted(p for p in source if p.endswith(suffix) or p.endswith(suffix + RESULT_GZ))
+    plain = {p for p in paths if not p.endswith(RESULT_GZ)}
+    both = [p for p in plain if p + RESULT_GZ in set(paths)]
+    if both:
+        raise ValueError(f"{len(both)} result files exist both plain and gzipped (e.g. {sorted(both)[0]}): "
+                         f"remove one form before loading")
+    return paths
+
+
+def read_result_lines(path: str, n: int = None) -> list:
+    """The lines (the first n) of a raw result file, plain or gzipped."""
+    import gzip
+    from itertools import islice
+
+    if path.endswith(RESULT_GZ):
+        with hfs.open(path, 'rb') as f, gzip.open(f, 'rt') as g:
+            return list(islice(g, n))
+    with hfs.open(path) as f:
+        return list(islice(f, n))
+
+
+def read_result_table(path: str, **kw) -> pd.DataFrame:
+    """A raw result file, plain or gzipped, as a DataFrame (pd.read_csv arguments in kw)."""
+    if path.endswith(RESULT_GZ):
+        with hfs.open(path, 'rb') as f:
+            return pd.read_csv(f, sep='\t', compression='gzip', **kw)
+    with hfs.open(path) as f:
+        return pd.read_csv(f, sep='\t', **kw)
+
+
 def check_result_groups(pheno_results_dir: str, calls: list, paths=None) -> None:
     """Stop if the existing .gene.txt files were made with another --groups (existing intervals are reused)."""
     if paths is None:
         paths = [x["path"] for x in hl.hadoop_ls(pheno_results_dir)]
     expected = {e.replace(':', ';') for e, _ in calls}
     found, n_checked = set(), 0
-    for path in sorted(x for x in paths if x.endswith('.gene.txt')):
-        with hfs.open(path) as f:
-            rows = [line.rstrip('\n').split('\t') for line in f if line.strip()]
+    for path in list_result_files(paths, '.gene.txt'):
+        rows = [line.rstrip('\n').split('\t') for line in read_result_lines(path) if line.strip()]
         if len(rows) < 2:
             continue
         if 'Run_group' in rows[0]:
@@ -332,11 +373,10 @@ def discover_pvalue_fields(directory: str) -> list:
     instead of hardcoding a mapping that can silently drift out of sync with
     whatever SAIGE build produced these files.
     """
-    matches = hfs.ls(f'{directory}/*.gene.txt')
+    matches = list_result_files(directory, '.gene.txt')
     if not matches:
         raise ValueError(f"No *.gene.txt files found under {directory}")
-    with hfs.open(matches[0].path) as f:
-        header = f.readline().strip().split('\t')
+    header = read_result_lines(matches[0], 1)[0].strip().split('\t')
     return [c for c in header if c.startswith('Pvalue') and not c.endswith('_log10')]
 
 
@@ -382,8 +422,7 @@ def read_gene_txt_tests(paths, p_field: str = 'Pvalue_Burden') -> pd.DataFrame:
     cols = ['Region', 'Group', 'Weight', 'max_MAF', p_field, 'BETA_Burden', 'SE_Burden', 'MAC', 'Number_rare']
 
     def _read(path):
-        with hfs.open(path) as f:
-            d = pd.read_csv(f, sep='\t', dtype={'max_MAF': str, 'Weight': str, p_field: str})
+        d = read_result_table(path, dtype={'max_MAF': str, 'Weight': str, p_field: str})
         d = d.loc[d.Group != 'Cauchy', [c for c in cols if c in d.columns]]
         d['chunk'] = os.path.basename(path)
         return d
@@ -470,8 +509,7 @@ def read_flexrv_native_gene_txt(paths, p_field: str = 'Pvalue_Burden') -> pd.Dat
             'nEff_Burden', 'MAC', 'Number_rare']
 
     def _read(path):
-        with hfs.open(path) as f:
-            d = pd.read_csv(f, sep='\t', dtype={'max_MAF': str, 'Weight': str, p_field: str}, na_values=['NA'])
+        d = read_result_table(path, dtype={'max_MAF': str, 'Weight': str, p_field: str}, na_values=['NA'])
         d = d[[c for c in cols if c in d.columns]]
         d['chunk'] = os.path.basename(path)
         return d
@@ -676,7 +714,7 @@ def export_flexrv_meta(directories: dict, group_cauchy_paths: dict, output_direc
 
     tests, per_ancestry_p, sizes, trait_types = {}, {}, {}, set()
     for ancestry, directory in directories.items():
-        paths = [m.path for m in hfs.ls(f'{directory}/*.gene.txt')] if hfs.exists(directory) else []
+        paths = list_result_files(directory, '.gene.txt')
         if not paths:
             print(f'[{ancestry.upper()}: {phenoname}] no *.gene.txt under {directory}; ancestry skipped')
             continue
@@ -745,11 +783,10 @@ def export_group_cauchy(directory: str, output_path: str, phenoname: str, trait_
     """
     import gzip
 
-    paths = [m.path for m in hfs.ls(f'{directory}/*.gene.txt')]
+    paths = list_result_files(directory, '.gene.txt')
     if not paths:
         raise ValueError(f"No *.gene.txt files found under {directory}")
-    with hfs.open(paths[0]) as f:
-        flexrv_native = 'Run_group' in f.readline().rstrip('\n').split('\t')
+    flexrv_native = 'Run_group' in read_result_lines(paths[0], 1)[0].rstrip('\n').split('\t')
     if flexrv_native:
         res = flexrv_native_group_cauchy_table(read_flexrv_native_gene_txt(paths))
     else:
@@ -815,7 +852,7 @@ def load_gene_data(directory: str,
         # Step 2 can finish with every test NA: with N < 1 / (2 * maxMAF) samples a single allele is
         # above the MAF ceiling and no marker is admitted. There is nothing to load then. The first
         # file is read alone so that a normal phenotype pays for one file, not for all of them.
-        paths = sorted(m.path for m in hfs.ls(f'{directory}/*.gene.txt'))
+        paths = list_result_files(directory, '.gene.txt')
         if paths and read_flexrv_native_gene_txt(paths[:1]).empty and read_flexrv_native_gene_txt(paths).empty:
             print(f'[{ancestry.upper()}: {phenoname}] every test under {directory} is NA (no marker admitted: '
                   f'sample too small for the MAF ceiling); nothing loaded')
@@ -891,10 +928,11 @@ def load_gene_data(directory: str,
     types.update({x: hl.tfloat64 for x in ('max_MAF', 'BETA_Burden', 'SE_Burden')})
     types.update({x: hl.tstr for x in p_value_fields})
     if flexrv_native:
-        single_assoc = sorted(m.path for m in hfs.ls(f'{directory}/*.result.singleAssoc.txt'))
+        single_assoc = list_result_files(directory, '.result.singleAssoc.txt')
         if not single_assoc:
             raise ValueError(f"No *.result.singleAssoc.txt files found under {directory}")
-        single_variant_ht = hl.import_table(single_assoc[0], delimiter='\t', impute=True, types = {'p.value':hl.tstr})
+        single_variant_ht = hl.import_table(single_assoc[0], delimiter='\t', impute=True, types = {'p.value':hl.tstr},
+                                            force=single_assoc[0].endswith(RESULT_GZ))
     elif not phenoname.endswith('male'):
         single_variant_ht = hl.import_table(f'{directory}/result_{phenoname}_chr1_000065419.result.singleAssoc.txt', delimiter='\t', impute=True, types = {'p.value':hl.tstr})
     else:
@@ -908,7 +946,10 @@ def load_gene_data(directory: str,
         n_controls = list(single_variant_ht.aggregate(hl.agg.collect_as_set(single_variant_ht.N_ctrl)))[0]
         N = n_cases + n_controls
 
-    ht = hl.import_table(f'{directory}/*.gene.txt', delimiter='\t', impute=True, types=types)
+    # gzipped chunks (--gzip-results) are small and read whole: force=True
+    gene_paths = list_result_files(directory, '.gene.txt')
+    ht = hl.import_table(gene_paths, delimiter='\t', impute=True, types=types,
+                         force=any(p.endswith(RESULT_GZ) for p in gene_paths))
     ht.describe()
     if heritability == -1.0: heritability = hl.null(hl.tfloat)
     if saige_version == 'NA': saige_version = hl.null(hl.tstr)
@@ -1274,6 +1315,7 @@ def run_saige_slim(
     min_case_count: int = 0,
     separation_check: str = "warn",
     weight_sets: str = None,
+    gzip_results: bool = False,
 ):
     """Gene-based step 2 on saige-slim (PGEN input) for flexRV_native and weighted mode.
 
@@ -1282,6 +1324,8 @@ def run_saige_slim(
     FlexRV is the default Beta(1,25) burden, unless weight_sets is given (weighted mode, see
     WEIGHTED_SLIM_BETA_SETS): then each call runs the group-file weight set and these Beta sets in
     one pass, and the Weight column is saige-slim's own.
+    gzip_results: the merged .gene.txt and the .result.singleAssoc.txt are gzipped in the job, so the
+    bucket holds <root>.gene.txt.gz and <root>.result.singleAssoc.txt.gz (the log stays plain).
     """
     MKL_OFF = "export MKL_NUM_THREADS=1; export MKL_DYNAMIC=false; export OMP_NUM_THREADS=1; export OMP_DYNAMIC=false; "
     j: Job = (
@@ -1291,8 +1335,11 @@ def run_saige_slim(
         .image(SAIGE_SLIM_DOCKER_IMAGE)
         .memory(memory)
     )
-    j.declare_resource_group(result={"gene.txt": "{root}", "result.singleAssoc.txt": "{root}.singleAssoc.txt"})
-    gene_out = j.result["gene.txt"]
+    gz = RESULT_GZ if gzip_results else ""
+    j.declare_resource_group(result={f"gene.txt{gz}": "{root}" + gz,
+                                     f"result.singleAssoc.txt{gz}": "{root}.singleAssoc.txt" + gz})
+    # with gzip_results the merged table is written plain to the job's scratch, checked, then gzipped
+    gene_out = "${BATCH_TMPDIR}/merged.gene.txt" if gzip_results else j.result["gene.txt"]
 
     # The pvar IDs are rewritten to the group files' CHROM:POS:REF:ALT, and plink2's chrPAR1/2 to
     # chrX (otherwise the pseudoautosomal genes are dropped).
@@ -1356,10 +1403,16 @@ def run_saige_slim(
     command += (
         f"awk -v 'labs={'|'.join(labels)}' -v 'betas={beta_labels}' -v 'betaw={DEFAULT_SAIGE_WEIGHT}' "
         f"'{MERGE_GROUP_CALLS_AWK}' {' '.join(parts)} > {gene_out}; "
-        f"cp {single_src}.singleAssoc.txt {j.result['result.singleAssoc.txt']}; "
-        f"if [[ $(wc -l < {group_file}) -gt 0 && $(wc -l < {gene_out}) -le 1 ]]; then "
+        + (f"cp {single_src}.singleAssoc.txt {j.result['result.singleAssoc.txt']}; " if not gzip_results else "")
+        + f"if [[ $(wc -l < {group_file}) -gt 0 && $(wc -l < {gene_out}) -le 1 ]]; then "
         f"echo 'group file not empty but no gene tested' | tee -a {j.stdout}; exit 1; fi"
     )
+    if gzip_results:
+        # -n: no name or timestamp in the header, so the same table gives the same bytes
+        command += (
+            f"; gzip -nc {gene_out} > {j.result[f'gene.txt{gz}']} && "
+            f"gzip -nc {single_src}.singleAssoc.txt > {j.result[f'result.singleAssoc.txt{gz}']}"
+        )
     j.command(command)
 
     p.write_output(j.result, output_root)
@@ -1898,6 +1951,9 @@ def main(args):
         weighted_slim = args.weighted_slim and analysis_type == 'gene'
         # step 2 on saige-slim (PGEN, Run_group-merged .gene.txt, single-variant tests in the same job)
         slim_step2 = flexrv_native or weighted_slim
+        if args.gzip_results and not slim_step2:
+            raise ValueError("--gzip-results is for step 2 on saige-slim only "
+                             "(--saige-gene-mode flexRV_native, or weighted with --weighted-slim)")
         saige_docker_image = SAIGE_SLIM_DOCKER_IMAGE if slim_step2 else SAIGE_DOCKER_IMAGE
         print(f"Docker image: {saige_docker_image}...")
         if analysis_type == 'gene':
@@ -1958,6 +2014,10 @@ def main(args):
         if weighted_slim:
             # same group files as weighted mode; results apart from the legacy weighted step 2
             result_subdir = resolve_mode_subdir(WEIGHTED_SLIM_DIR, args.saige_gene_weight)
+        if args.results_tag:
+            # results and hail tables apart from the untagged run; same group files, null models and pgen
+            result_subdir = f"{result_subdir}_{args.results_tag}"
+            print(f"--results-tag: results and hail tables under {result_subdir}")
 
         RESULT_ROOT = f'{RESULTS_PATH}/{software_type}{analysis_type}_results{"" if not args.misc_test else "_misc"}'
         EXTERNAL_RESULT_ROOT = f'{EXTERNAL_ANALYSIS_BUCKET}/{software_type}{analysis_type}_results{"" if not args.misc_test else "_misc"}'
@@ -2331,8 +2391,8 @@ def main(args):
 
                         run_interval = (
                             overwrite_results
-                            or (f"{results_path}.{'gene' if analysis_type == 'gene' else 'single_variant'}.txt"
-                            not in results_already_created)
+                            or not any(f"{results_path}.{'gene' if analysis_type == 'gene' else 'single_variant'}.txt{z}"
+                                       in results_already_created for z in ("", RESULT_GZ))
                         )
                         if run_interval and slim_step2:
                             saige_task = run_saige_slim(
@@ -2355,6 +2415,7 @@ def main(args):
                                 min_case_count=args.slim_min_case_count,
                                 separation_check=args.slim_separation_check,
                                 weight_sets=WEIGHTED_SLIM_BETA_SETS if weighted_slim else None,
+                                gzip_results=args.gzip_results,
                             )
                             saige_task.attributes.update(
                                 {"interval": str(interval), "ancestry": ancestry, 'name': 'saigeTrue',
@@ -2572,6 +2633,8 @@ def main(args):
             raise ValueError(f"--create-flexrv-meta: no ancestries in --ancestries {args.ancestries!r}")
         meta_mode = WEIGHTED_SLIM_DIR if meta_weighted_slim else args.saige_gene_mode
         subdir = f"{args.saige_gene_map_source}/{resolve_mode_subdir(meta_mode, args.saige_gene_weight)}"
+        if args.results_tag:
+            subdir = f"{subdir}_{args.results_tag}"
         meta_cct_sets = WEIGHTED_SLIM_CCT_SETS if meta_weighted_slim else None
         if meta_cct_sets:
             print(f'weighted_slim META: Pvalue_meta_cct = CCT over {list(meta_cct_sets)} (per-set meta p kept)')
@@ -2923,6 +2986,19 @@ if __name__ == "__main__":
         help="--create-flexrv-meta: also write gene_results_flexrv_meta_per_set.tsv.gz, the Stouffer Z and p "
              "of every weight set (diagnostic; about 40 times the size of the main table)",
         action="store_true",
+    )
+    parser.add_argument(
+        "--gzip-results",
+        help="Step 2 on saige-slim: gzip <root>.gene.txt and <root>.result.singleAssoc.txt in the job, before the "
+             "copy to the bucket (the .gene.log stays plain). The load steps read both forms; an interval with a "
+             "result in either form is not rerun",
+        action="store_true",
+    )
+    parser.add_argument(
+        "--results-tag",
+        help="--run-pipeline, --create-flexrv-meta: suffix of the results and hail-table folder "
+             "(<mode>/<WEIGHT>_<tag>), to keep a trial run apart from the untagged one. Group files, null models "
+             "and pgen are the usual ones. Not read by --run-discovery",
     )
     parser.add_argument(
         "--overwrite-meta", help="Overwrite meta HT / the FlexRV meta tables", action="store_true"
