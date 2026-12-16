@@ -52,6 +52,12 @@ GNOMAD_CONSTRAINT = "gs://gcp-public-data--gnomad/release/4.1/constraint/gnomad.
 CLINVAR_VERSION = "20250504"              # release of the gnomAD ClinVar resource
 GENCODE_V29_URL = ("https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_29/"
                    "gencode.v29.annotation.gtf.gz")
+UKBBGYM_DATASET = "gagneurlab/ukbbgym"     # UKBBGym benchmark, Genebass setup (Hugging Face dataset, CC BY 4.0)
+UKBBGYM_REVISION = "ab93b9f325f50132b1d7b429e0c9d03040cd8330"   # dataset revision the master table is taken from
+UKBBGYM_MASTER_URL = (f"https://huggingface.co/datasets/{UKBBGYM_DATASET}/resolve/{UKBBGYM_REVISION}/"
+                      "genebass_annotated.parquet")
+UKBBGYM_CLINVAR_URL = (f"https://huggingface.co/datasets/{UKBBGYM_DATASET}/resolve/{UKBBGYM_REVISION}/"
+                       "other_benchmarks/clinvar_annotated.parquet")
 
 # Ensembl ID of the gene symbols the Genebass VEP table gives none for
 MISSING_GENE_IDS = {
@@ -79,6 +85,8 @@ def get_external_path(name: str):
     """Raw third-party files that are on no public bucket (downloaded by process_data/build_references.py)."""
     files = {
         "gencode_v29_gtf": "gencode.v29.annotation.gtf.gz",
+        "ukbbgym_master": "ukbbgym/genebass_annotated.parquet",  # UKBBGym master table (scallionML/benchmark.py)
+        "ukbbgym_clinvar": "ukbbgym/clinvar_annotated.parquet",  # UKBBGym ClinVar table (scallionML/benchmark.py)
     }
     assert name in files, f"Name has to be from {list(files)}"
     return f"{EXTERNAL_ROOT}/{files[name]}"
@@ -225,6 +233,8 @@ def get_scallionml_prediction_path(name: str):
         "calibration_curves": "calibration_curves.tsv",
         "imputation_summary": "imputation_summary.tsv",
         "all_missense": "all_missense_scallionML.parquet",       # every possible missense variant
+        "ukbbgym_scores": "ukbbgym_scores.parquet",              # scores of the UKBBGym variants (benchmark.py)
+        "ukbbgym_clinvar_scores": "ukbbgym_clinvar_scores.parquet",   # scores of its ClinVar variants (benchmark.py)
     }
     assert name in files, f"Name has to be from {list(files)}"
     return f"{SCALLIONML_ROOT}/predictions/{files[name]}"
