@@ -87,6 +87,10 @@ def get_external_path(name: str):
         "gencode_v29_gtf": "gencode.v29.annotation.gtf.gz",
         "ukbbgym_master": "ukbbgym/genebass_annotated.parquet",  # UKBBGym master table (scallionML/benchmark.py)
         "ukbbgym_clinvar": "ukbbgym/clinvar_annotated.parquet",  # UKBBGym ClinVar table (scallionML/benchmark.py)
+        # Hawkes et al. 2025 (UKB WGS x Olink, Zenodo 10.5281/zenodo.14203628), EUR single variants: the rows at
+        # Genebass variants, and every variant within 1 Mb of the gene (process_data/README.md)
+        "hawkes_single_eur_exome": "hawkes_2025/single_eur_exome.tsv",
+        "hawkes_single_eur": "hawkes_2025/single_eur.tsv.gz",
     }
     assert name in files, f"Name has to be from {list(files)}"
     return f"{EXTERNAL_ROOT}/{files[name]}"
@@ -106,6 +110,9 @@ def get_processed_path(name: str):
         "clinvar_high_enrichment": "clinvar_high_enrichment.tsv",
         "clinvar_low_enrichment": "clinvar_low_enrichment.tsv",
         "protein_bridge": "protein_bridge.parquet",               # (variant, gene) -> UniProt residue (AlphaMissense)
+        "genebass_variant_annotation": "genebass_variant_annotation.tsv.bgz",  # markerID, gene, annotation
+        "hawkes_cis_variants": "hawkes_cis_variants.tsv.gz",      # pLoF, missense, synonymous effects on the own protein
+        "hawkes_lead_common": "hawkes_lead_common.tsv",           # strongest common (MAF >= 1%) variant per protein
     }
     assert name in files, f"Name has to be from {list(files)}"
     return f"{PROCESSED_ROOT}/{files[name]}"
@@ -243,6 +250,19 @@ def get_scallionml_prediction_path(name: str):
 def get_scallionml_results_path(result_type: str, name: str):
     assert result_type in ["figures", "tables"], "Name has to be from ['figures', 'tables']"
     return f"{SCALLIONML_ROOT}/results/{result_type}/{name}"
+
+
+def get_protein_benchmark_path(name: str):
+    """Reference of the protein-level benchmark (Hawkes et al. 2025; scallionML/benchmark.py --protein-score)."""
+    files = {
+        "references": "plof_references.tsv",          # pLoF reference effect on the protein, per gene x protein
+        "scores": "scores.tsv.gz",                    # five log-likelihoods per missense / synonymous variant x protein
+        "scores_qc": "scores_qc.tsv.gz",              # the protein score: one protein per gene, QC passed
+        "synonymous_qc": "synonymous_qc.tsv.gz",      # the same for synonymous variants (control)
+        "summary": "summary.json",
+    }
+    assert name in files, f"Name has to be from {list(files)}"
+    return f"{SCALLIONML_ROOT}/protein_benchmark/{files[name]}"
 
 
 ##################### WEIGHTED BURDEN PATHS #####################
